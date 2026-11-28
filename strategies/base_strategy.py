@@ -71,7 +71,13 @@ class BaseStrategy(ABC):
         self.name = name
         self.params = params
         self.enabled = params.get("enabled", True)
-        self._last_active_mode: Optional[str] = None
+        # Initialise to the current mode so the first property read does not
+        # mistake "startup" for a mode change and wipe an override set before it.
+        try:
+            from config.settings import get_settings
+            self._last_active_mode: Optional[str] = get_settings().active_mode
+        except Exception:
+            self._last_active_mode = None
         self._min_confluence_score_override: Optional[float] = None
         self._default_sessions = params.get("active_sessions", [])
         self._last_signal: Optional[TradingSignal] = None

@@ -1,12 +1,29 @@
 """
-Main Bot Orchestrator
+Main Bot Orchestrator (v3)
 
 The central event loop that coordinates all components:
-Data → Analysis → Strategy → AI → Sentiment → Confluence → Execution
+Data → Analysis → Strategy → AI → Sentiment → Confluence → Guardian → Execution
+
+v3 highlights
+-------------
+* Position management (trailing stops, smart exits, deal sync) runs EVERY
+  cycle — entry blocks (rollover, news, pause) no longer skip it, and the
+  rollover hour no longer turns the loop into a tight busy-loop.
+* All entry gates go through one place (``_entry_block_reason``) including the
+  persisted ``TradingGuardian`` (kill switch, equity daily loss, drawdown,
+  loss-streak breaker, market closed, Friday cut-off) and the regime
+  detector's ``should_trade`` flag (previously ignored).
+* Signals are computed on CLOSED candles (no repainting) and each strategy
+  acts at most once per closed bar.
+* The AI model is fed the timeframe it was trained on.
+* Smart exits / pending-order guardian / trailing stops only touch
+  positions the bot owns (magic number) on the bot's symbol.
+* Heartbeat file for the dashboard's /api/health and external watchdogs.
 """
 
 import asyncio
-import signal
+import json
+import os
 import sys
 import time
 from datetime import datetime, timezone
@@ -18,15 +35,17 @@ from analysis.sentiment import SentimentAggregator
 from analysis.technical import TechnicalAnalyzer
 from ai.price_predictor import PricePredictor
 from ai.signal_classifier import SignalClassifier
-from config.settings import get_settings, LOGS_DIR
+from config.settings import get_settings, LOGS_DIR, DATA_DIR
+from core.guardian import TradingGuardian, active_sessions
 from core.mt5_connector import MT5Connector
 from core.scheduler import BotScheduler
+from core.state_store import StateStore
 from news.economic_events import EconomicEventsManager
 from database import crud
 from database.models import init_database
 from execution.risk_manager import RiskManager
 from execution.trade_executor import TradeExecutor
-from execution.trailing_stop import TrailingStopManager
+from execution.trailing_stop import TrailingStopManager, strategy_from_comment
 from news.news_fetcher import NewsFetcher
 from news.news_analyzer import NewsAnalyzer
 from strategies.day_trading import DayTradingStrategy
@@ -35,6 +54,29 @@ from strategies.scalping import ScalpingStrategy
 from strategies.signal_aggregator import SignalAggregator
 from strategies.swing_trading import SwingTradingStrategy
 from notifications.telegram_bot import TelegramNotifier
+
+HEARTBEAT_FILE = DATA_DIR / "heartbeat.json"
+
+# Entry-block reasons that deserve a one-off Telegram risk alert when they start
+_ALERT_KEYWORDS = ("kill switch", "daily equity", "drawdown", "loss-streak")
+
+# strategy → (signal timeframe, higher timeframe)
+_STRATEGY_FRAMES = {
+    "scalping": ("M5", "H1"),
+    "day_trading": ("H1", "H4"),
+    "swing_trading": ("H4", "D1"),
+}
+
+
+def _atr_of(df) -> Optional[float]:
+    try:
+        if df is not None and "atr" in df.columns:
+            val = float(df["atr"].iloc[-1])
+            if val == val and val > 0:  # not NaN
+                return val
+    except Exception:
+        pass
+    return None
 
 
 class TradingBot:
@@ -45,12 +87,12 @@ class TradingBot:
     1. Fetch market data from MT5
     2. Analyze with technical indicators
     3. Detect market regime
-    4. Run active strategies based on regime
+    4. Run active strategies based on regime (closed bars)
     5. Get AI predictions
     6. Check news sentiment
     7. Calculate confluence score
-    8. Execute trade if conditions are met
-    9. Manage trailing stops
+    8. Pass the account guardian & risk manager
+    9. Execute, then manage open positions
     10. Repeat
     """
 
@@ -59,11 +101,18 @@ class TradingBot:
         self._running = False
         self._shutdown_event = asyncio.Event()
 
+        # ── Safety layer ─────────────────────────────────────────────────
+        self.guardian = TradingGuardian(
+            state=StateStore(DATA_DIR / "guardian_state.json"),
+            params=self.settings.guardian_params,
+            data_dir=DATA_DIR,
+        )
+
         # ── Core Components ──────────────────────────────────────────────
         self.mt5 = MT5Connector()
-        self.risk_manager = RiskManager(self.mt5)
+        self.risk_manager = RiskManager(self.mt5, guardian=self.guardian)
         self.trade_executor = TradeExecutor(self.mt5, self.risk_manager)
-        self.trailing_stop = TrailingStopManager(self.mt5)
+        self.trailing_stop = TrailingStopManager.persistent(self.mt5)
 
         # ── Analysis ─────────────────────────────────────────────────────
         self.technical = TechnicalAnalyzer()
@@ -101,6 +150,14 @@ class TradingBot:
         self._last_news_check: Optional[datetime] = None
         self._last_regime = None
         self._trading_paused = start_paused
+        self._last_block_reason: Optional[str] = None
+        self._last_market_open: Optional[bool] = None
+        self._attempted_bars: dict[str, str] = {}
+        self._retrain_lock = asyncio.Lock()
+        self._news_lock = asyncio.Lock()
+        self.last_cycle_info: dict = {}
+
+    # ── Logging ──────────────────────────────────────────────────────────
 
     def _setup_logging(self):
         """Configure loguru logging."""
@@ -110,7 +167,6 @@ class TradingBot:
             sys.stderr.reconfigure(encoding="utf-8")
         logger.remove()  # Remove default handler
 
-        # Console output
         logger.add(
             sys.stdout,
             format=(
@@ -123,7 +179,6 @@ class TradingBot:
             colorize=True,
         )
 
-        # File output (rotated daily)
         logger.add(
             str(LOGS_DIR / "bot_{time:YYYY-MM-DD}.log"),
             rotation="1 day",
@@ -132,46 +187,37 @@ class TradingBot:
             format="{time:YYYY-MM-DD HH:mm:ss} | {level: <8} | {name}:{function} | {message}",
         )
 
+    # ── Lifecycle ────────────────────────────────────────────────────────
+
     async def start(self):
         """Start the trading bot."""
         self._setup_logging()
 
         logger.info("=" * 60)
-        logger.info("  XAUUSD AI Trading Bot — Starting Up")
+        logger.info("  XAUUSD AI Trading Bot — Starting Up (v3)")
         logger.info("=" * 60)
 
-        # Initialize database
         init_database()
 
         # Start interactive 2-way Telegram polling immediately so bot is responsive
         await self.telegram.start_polling()
 
-        # Connect to MT5 terminal
-        mt5_connected = self.mt5.connect()
+        # Connect to MT5 terminal (in a worker thread so Telegram stays responsive)
+        mt5_connected = await asyncio.to_thread(self.mt5.connect)
         if not mt5_connected:
-            logger.error("Initial MT5 connection failed — waiting and retrying in background")
+            logger.error("Initial MT5 connection failed — continuing and reconnecting in the background")
             await self.telegram.send_bot_status(
                 "CONNECTING",
-                "⚠️ MetaTrader 5 terminal is offline or loading. The bot is actively attempting connection in the background..."
+                "⚠️ MetaTrader 5 terminal is offline or loading. The bot keeps retrying in the background "
+                "and will start scanning as soon as the terminal is reachable.",
             )
-            # Try a second round with retries
-            mt5_connected = self.mt5.connect(max_retries=10, retry_delay=3)
 
-        if not mt5_connected:
-            logger.critical("Failed to connect to MT5 after extended retries")
-            await self.telegram.send_bot_status(
-                "STOPPED",
-                "❌ Could not connect to MetaTrader 5. Please ensure MT5 terminal is installed and valid credentials are in config/.env."
-            )
-            return
-
-        # Load AI models
         self.price_predictor.load_model()
         self.signal_classifier.load_model()
 
-        # Display account info
-        account = self.mt5.get_account_info()
+        account = self.mt5.get_account_info(auto_reconnect=False) if mt5_connected else None
         if account:
+            self.guardian.update_equity(account)
             logger.info(
                 f"Account: {account['login']} | "
                 f"Balance: ${account['balance']:,.2f} | "
@@ -180,67 +226,26 @@ class TradingBot:
             )
 
         if self.settings.demo_mode:
-            logger.warning("⚠️ DEMO MODE — Trades will execute on demo account")
+            logger.warning("⚠️ DEMO MODE flag is set — verify the MT5 account type before trusting results")
 
-        # Send startup notification via Telegram
-        mode = "DEMO" if self.settings.demo_mode else "LIVE"
-        balance_str = f"${account['balance']:,.2f}" if account else "N/A"
-        active_profile = self.settings.active_mode.upper()
-        mode_icons = {"SAFE": "🛡️", "MODERATE": "⚖️", "AGGRESSIVE": "⚡"}
-        profile_emoji = mode_icons.get(active_profile, "🎛️")
-        
-        mt5_privacy_str = "🙈 Hidden in Background" if getattr(self.settings.mt5, "hide_terminal", True) else "👁️ Visible on Desktop"
+        await self._send_startup_status(account)
 
-        if self._trading_paused:
-            status_title = "STANDBY (PC Online — Ready to Start)"
-            details = (
-                f"🔌 <b>PC Online & Connected to Internet</b>\n\n"
-                f"• <b>Account:</b> <code>{account['login'] if account else 'N/A'}</code> ({account.get('server', '') if account else ''})\n"
-                f"• <b>Balance:</b> <code>{balance_str}</code>\n"
-                f"• <b>Active Profile:</b> {profile_emoji} <code>{active_profile}</code>\n"
-                f"• <b>MT5 Terminal:</b> {mt5_privacy_str}\n"
-                f"• <b>Trading Engine:</b> 🟡 STANDBY (Ready)\n\n"
-                f"<i>Tap <b>🚀 START TRADING BOT</b> below or send <code>/startbot</code> anytime from your phone to start live trading.</i>"
-            )
-        else:
-            status_title = f"RUNNING ({mode})"
-            details = (
-                f"🟢 <b>Automated Trading Engine Active & Scanning</b>\n\n"
-                f"• <b>Account:</b> <code>{account['login'] if account else 'N/A'}</code>\n"
-                f"• <b>Balance:</b> <code>{balance_str}</code>\n"
-                f"• <b>Active Profile:</b> {profile_emoji} <code>{active_profile}</code>\n"
-                f"• <b>MT5 Terminal:</b> {mt5_privacy_str}\n"
-                f"• <b>Symbol:</b> <code>{self.settings.symbol}</code>"
-            )
-
-        await self.telegram.send_bot_status(status_title, details)
-
-        # Start background task scheduler (non-blocking news, economic calendar & daily report)
+        # Background jobs (news, economic calendar, daily report, retraining)
         self.scheduler.add_news_job(
             self._process_news,
-            interval_minutes=self.settings.news_params.get("check_interval_minutes", 15)
+            interval_minutes=self.settings.news_params.get("check_interval_minutes", 15),
         )
-        self.scheduler.add_economic_events_job(
-            self.economic_events.fetch_upcoming_events,
-            interval_hours=1
-        )
-        self.scheduler.add_daily_summary_job(
-            self._send_daily_summary_task,
-            hour=21,
-            minute=0
-        )
-        self.scheduler.add_model_retrain_job(
-            self._retrain_model_task,
-            interval_hours=12
-        )
+        self.scheduler.add_economic_events_job(self.economic_events.fetch_upcoming_events, interval_hours=1)
+        summary_h, summary_m = self._daily_summary_time()
+        self.scheduler.add_daily_summary_job(self._send_daily_summary_task, hour=summary_h, minute=summary_m)
+        self.scheduler.add_model_retrain_job(self._retrain_model_task, interval_hours=12)
         self.scheduler.start()
-        # Fetch initial economic calendar immediately so protection is active from cycle 1
+
+        # Kick off calendar + news immediately so protection is active from cycle 1
         asyncio.create_task(self.economic_events.fetch_upcoming_events())
+        asyncio.create_task(self._process_news())
 
-        # Register shutdown handlers
         self._running = True
-
-        # Start main loop
         try:
             await self._main_loop()
         except KeyboardInterrupt:
@@ -251,269 +256,415 @@ class TradingBot:
         finally:
             await self.stop()
 
+    async def _send_startup_status(self, account: Optional[dict]):
+        mode = "DEMO" if self.settings.demo_mode else "LIVE"
+        balance_str = f"${account['balance']:,.2f}" if account else "N/A"
+        active_profile = self.settings.active_mode.upper()
+        profile_emoji = {"SAFE": "🛡️", "MODERATE": "⚖️", "AGGRESSIVE": "⚡"}.get(active_profile, "🎛️")
+        mt5_privacy_str = (
+            "🙈 Hidden in Background" if getattr(self.settings.mt5, "hide_terminal", True) else "👁️ Visible on Desktop"
+        )
+        login = account["login"] if account else "N/A"
+        server = account.get("server", "") if account else ""
+        guard = self.guardian.status(account)
+        guard_line = "🛑 KILL SWITCH ENGAGED" if guard["kill_switch"] else "✅ Armed"
+
+        if self._trading_paused:
+            status_title = "STANDBY (PC Online — Ready to Start)"
+            details = (
+                f"🔌 <b>PC Online & Connected to Internet</b>\n\n"
+                f"• <b>Account:</b> <code>{login}</code> ({server})\n"
+                f"• <b>Balance:</b> <code>{balance_str}</code>\n"
+                f"• <b>Active Profile:</b> {profile_emoji} <code>{active_profile}</code>\n"
+                f"• <b>MT5 Terminal:</b> {mt5_privacy_str}\n"
+                f"• <b>Safety Guardian:</b> {guard_line}\n"
+                f"• <b>Trading Engine:</b> 🟡 STANDBY (Ready)\n\n"
+                f"<i>Tap <b>🚀 START TRADING BOT</b> below or send <code>/startbot</code> anytime from your phone to start live trading.</i>"
+            )
+        else:
+            status_title = f"RUNNING ({mode})"
+            details = (
+                f"🟢 <b>Automated Trading Engine Active & Scanning</b>\n\n"
+                f"• <b>Account:</b> <code>{login}</code>\n"
+                f"• <b>Balance:</b> <code>{balance_str}</code>\n"
+                f"• <b>Active Profile:</b> {profile_emoji} <code>{active_profile}</code>\n"
+                f"• <b>MT5 Terminal:</b> {mt5_privacy_str}\n"
+                f"• <b>Safety Guardian:</b> {guard_line}\n"
+                f"• <b>Symbol:</b> <code>{self.settings.symbol}</code>"
+            )
+        await self.telegram.send_bot_status(status_title, details)
+
+    def _daily_summary_time(self) -> tuple[int, int]:
+        raw = str((self.settings.trading_params.get("telegram", {}) or {}).get("daily_summary_time", "21:00"))
+        try:
+            hh, mm = raw.split(":")[:2]
+            return int(hh) % 24, int(mm) % 60
+        except Exception:
+            return 21, 0
+
     async def stop(self):
         """Gracefully stop the bot."""
         logger.info("Shutting down...")
         self._running = False
-        self.scheduler.shutdown()
+        self._shutdown_event.set()
+        try:
+            self.scheduler.shutdown()
+        except Exception as e:
+            logger.debug(f"Scheduler shutdown: {e}")
         await self.telegram.stop_polling()
         self.mt5.disconnect()
+        self._write_heartbeat(status="STOPPED")
         logger.info("Bot stopped successfully")
 
-    async def _main_loop(self):
-        """Main trading loop."""
-        # Determine loop intervals based on active strategies
-        loop_interval = 30  # seconds (check every 30s)
+    # ── Main loop ────────────────────────────────────────────────────────
 
+    async def _main_loop(self):
+        """Main trading loop — every cycle always sleeps; errors never spin."""
+        loop_interval = max(5, int(self.settings.execution_params.get("loop_interval_seconds", 30)))
         logger.info(f"Main loop started | Check interval: {loop_interval}s")
 
         while self._running:
+            self._cycle_count += 1
+            cycle_start = time.time()
             try:
-                self._cycle_count += 1
-                cycle_start = time.time()
-
-                # ── Step 1: Ensure MT5 connection ────────────────────────
-                if not self.mt5.ensure_connected():
-                    logger.warning("MT5 disconnected — waiting for reconnect...")
-                    await asyncio.sleep(10)
-                    continue
-
-                # ── Step 2: Fetch market data ────────────────────────────
-                # Get data for multiple timeframes
-                df_m5 = self.mt5.get_rates(timeframe="M5", count=500)
-                df_h1 = self.mt5.get_rates(timeframe="H1", count=500)
-                df_h4 = self.mt5.get_rates(timeframe="H4", count=500)
-                df_d1 = self.mt5.get_rates(timeframe="D1", count=500)
-
-                if df_h1 is None:
-                    logger.warning("Failed to fetch H1 data — skipping cycle")
-                    await asyncio.sleep(loop_interval)
-                    continue
-
-                # ── Step 3: Detect market regime ─────────────────────────
-                df_h4_analyzed = self.technical.add_all_indicators(df_h4.copy()) if df_h4 is not None else None
-                if df_h4_analyzed is not None:
-                    regime = self.regime_detector.analyze(df_h4_analyzed)
-                    self._last_regime = regime
-                else:
-                    regime = None
-
-                # ── Step 4: Get AI predictions ───────────────────────────
-                ai_prediction = self.signal_classifier.predict(df_h1)
-
-                # ── Step 5: Check economic events & news ─────────────────
-                imminent, ev_name = self.economic_events.is_high_impact_imminent()
-                if imminent and self._cycle_count % 10 == 0:
-                    logger.warning(f"⚠️ High-impact economic event: {ev_name} — new entries paused")
-
-                if self.news_fetcher.should_fetch():
-                    asyncio.create_task(self._process_news())
-
-                sentiment = self.sentiment_aggregator.get_signal()
-
-                # ── Step 6: Run active strategies ────────────────────────
-                best_signal = None
-                best_confluence = None
-
-                # Skip strategy execution if paused via Telegram or high-impact event imminent
-                if getattr(self, "_trading_paused", False) or imminent:
-                    best_signal = None
-                else:
-                    now_utc = datetime.now(timezone.utc)
-                    now_hour = now_utc.hour
-
-                    # Rollover dead zone shield: 21:00-22:00 UTC (spread blowout risk)
-                    if now_hour == 21:
-                        if self._cycle_count % 20 == 0:
-                            logger.info("⏸️ Daily Rollover Hour (21:00-22:00 UTC) — market spread blowout shield active")
-                        continue
-
-                    # Determine active sessions for current UTC time
-                    active_current_sessions = []
-                    if 0 <= now_hour < 8:
-                        active_current_sessions.append("asian")
-                    if 8 <= now_hour < 16:
-                        active_current_sessions.append("london")
-                    if 13 <= now_hour < 21:
-                        active_current_sessions.append("new_york")
-                    if 13 <= now_hour < 16:
-                        active_current_sessions.append("london_ny_overlap")
-
-                    for strategy_name, strategy in self.strategies.items():
-                        if not strategy.enabled:
-                            continue
-
-                        # Active session filter for strategy
-                        allowed_sessions = getattr(strategy, "active_sessions", [])
-                        if allowed_sessions and not any(s in active_current_sessions for s in allowed_sessions):
-                            continue
-
-                        # Check if regime recommends this strategy
-                        if regime and not self.regime_detector.is_strategy_recommended(
-                            strategy_name, regime
-                        ):
-                            continue
-
-                        # Select appropriate dataframe + higher-TF for the strategy
-                        if strategy_name == "scalping" and df_m5 is not None:
-                            df = df_m5.copy()
-                            higher_tf = df_h1.copy() if df_h1 is not None else None
-                        elif strategy_name == "day_trading":
-                            df = df_h1.copy()
-                            higher_tf = df_h4.copy() if df_h4 is not None else None
-                        elif strategy_name == "swing_trading" and df_h4 is not None:
-                            df = df_h4.copy()
-                            higher_tf = df_d1.copy() if df_d1 is not None else None
-                        else:
-                            continue
-
-                        # Run strategy with multi-TF confirmation
-                        try:
-                            analysis = strategy.analyze(df, higher_tf_df=higher_tf)
-                            signal = strategy.generate_signal(df, analysis)
-                            strategy._last_signal = signal
-                        except TypeError:
-                            # Fallback for strategies that don't accept higher_tf_df yet
-                            signal = strategy.run(df)
-
-                        if not signal.is_actionable:
-                            continue
-
-                        # Check regime directional alignment and counter-trend allowance
-                        trend_dir = regime.trend_direction if regime else "NEUTRAL"
-                        regime_name = regime.regime.value if regime else "RANGING"
-                        is_aligned = True
-                        if regime_name == "RANGING":
-                            # In ranging markets, oscillating trades (both BUY and SELL) are structurally valid
-                            is_aligned = True
-                        elif trend_dir == "UP" and signal.direction.value == "SELL":
-                            is_aligned = False
-                        elif trend_dir == "DOWN" and signal.direction.value == "BUY":
-                            is_aligned = False
-
-                        allow_counter = bool(self.settings.active_mode_config.get("allow_counter_trend", False))
-                        if not is_aligned and not allow_counter:
-                            logger.info(
-                                f"🚫 Counter-trend signal vetoed: {signal.direction.value} {strategy_name} "
-                                f"in {regime.regime.value if regime else 'TREND'} ({trend_dir} trend)"
-                            )
-                            continue
-
-                        # Compute temporal self-attention alignment (Book Ch. 5)
-                        attention_analysis = self.attention_scorer.analyze_alignment(
-                            df=df,
-                            signal_direction=signal.direction.value,
-                        )
-
-                        # Calculate confluence with dynamic regime and attention
-                        confluence = self.signal_aggregator.calculate_confluence(
-                            strategy_signal=signal,
-                            ai_prediction=ai_prediction,
-                            sentiment=sentiment,
-                            regime_analysis={
-                                "is_recommended": is_aligned,
-                                "position_modifier": regime.position_size_modifier if regime else 1.0,
-                                "regime": regime.regime.value if regime else "RANGING",
-                                "trend_direction": trend_dir,
-                                "allow_counter_trend": allow_counter,
-                                "adx": getattr(regime, "adx_value", 15.0) if regime else 15.0,
-                                "volatility": getattr(regime, "volatility_label", "NORMAL") if regime else "NORMAL",
-                            },
-                            attention_analysis=attention_analysis,
-                            min_score=strategy.min_confluence_score,
-                        )
-
-                        # Screen prospective signal through Autonomous Mistake Memory Guard
-                        if confluence.should_execute:
-                            approved, guard_reason, penalty = self.trade_learner.screen_prospective_signal(
-                                strategy_name=strategy_name,
-                                direction=signal.direction.value,
-                                confluence_score=confluence.total_score,
-                                regime_val=regime.regime.value if regime else "RANGING",
-                                sentiment_score=sentiment.get("score", 0) if sentiment else 0.0,
-                            )
-                            if not approved:
-                                logger.warning(f"🛡️ Signal Vetoed by Mistake Guard: {guard_reason}")
-                                continue
-
-                            # Apply any learning penalty to confluence conviction
-                            effective_score = confluence.total_score - penalty
-                            if best_confluence is None or effective_score > getattr(best_confluence, "effective_score", best_confluence.total_score):
-                                confluence.effective_score = effective_score
-                                best_signal = signal
-                                best_confluence = confluence
-
-                # ── Step 7: Execute if conditions met ────────────────────
-                if best_signal and best_confluence and best_confluence.should_execute:
-                    result = self.trade_executor.execute_signal(
-                        signal=best_signal,
-                        confluence_score=best_confluence.total_score,
-                        sentiment_score=sentiment.get("score", 0) if sentiment else 0,
-                        ai_prediction=ai_prediction.get("direction", ""),
-                        ai_confidence=ai_prediction.get("confidence", 0),
-                        regime=regime.regime.value if regime else "",
-                        risk_modifier=regime.position_size_modifier if regime else 1.0,
-                    )
-
-                    if result:
-                        logger.success(f"🎯 Trade opened: {result}")
-                        # Send Telegram notification
-                        await self.telegram.send_trade_opened(result)
-
-                # ── Step 8: Manage trailing stops ────────────────────────
-                if df_h1 is not None and "atr" not in df_h1.columns:
-                    df_h1 = self.technical.add_atr(df_h1)
-                current_atr = float(df_h1["atr"].iloc[-1]) if df_h1 is not None and "atr" in df_h1.columns else 2.0
-                self.trailing_stop.update_all_positions(current_atr)
-
-                # ── Step 8b: Smart Midway Exit Guardian ───────────────────
-                await self._check_smart_midway_exits(
-                    regime=regime,
-                    ai_prediction=ai_prediction,
-                    df_h1=df_h1,
-                    imminent_event=imminent,
-                    event_name=ev_name if imminent else "",
-                )
-
-                # ── Step 8c: Autonomous Pending Order Guardian ────────────
-                await self._check_pending_orders_validity(
-                    regime=regime,
-                    ai_prediction=ai_prediction,
-                    imminent_event=imminent,
-                    event_name=ev_name if imminent else "",
-                    df_h1=df_h1,
-                )
-
-                # ── Step 9: Sync positions, Learn & Notify Closes ────────
-                closed_trades = self.trade_executor.sync_positions()
-                for c_trade in closed_trades:
-                    # Autonomous learning adaptation from closed trade outcome
-                    try:
-                        lesson_res = self.trade_learner.on_trade_closed(c_trade)
-                    except Exception as e:
-                        logger.error(f"Error running trade learning on #{c_trade.get('ticket')}: {e}")
-                    await self.telegram.send_trade_closed(c_trade)
-
-                # ── Step 10: Performance snapshot (every 100 cycles) ─────
-                if self._cycle_count % 100 == 0:
-                    await self._save_performance_snapshot()
-
-                # ── Timing ───────────────────────────────────────────────
-                elapsed = time.time() - cycle_start
-                sleep_time = max(0, loop_interval - elapsed)
-
-                if self._cycle_count % 10 == 0:
-                    logger.debug(
-                        f"Cycle #{self._cycle_count} complete in {elapsed:.2f}s | "
-                        f"Regime: {regime.regime.value if regime else 'N/A'} | "
-                        f"Sentiment: {sentiment.get('direction', 'N/A') if sentiment else 'N/A'}"
-                    )
-
-                await asyncio.sleep(sleep_time)
-
+                await self._run_cycle()
             except Exception as e:
-                logger.error(f"Error in main loop cycle #{self._cycle_count}: {e}")
-                await asyncio.sleep(loop_interval)
+                logger.exception(f"Error in main loop cycle #{self._cycle_count}: {e}")
+                self._write_heartbeat(status="ERROR", extra={"error": str(e)[:200]})
+
+            elapsed = time.time() - cycle_start
+            sleep_time = max(1.0, loop_interval - elapsed)
+            try:
+                await asyncio.wait_for(self._shutdown_event.wait(), timeout=sleep_time)
+            except asyncio.TimeoutError:
+                pass
+
+    def _fetch_frames(self) -> dict:
+        frames = {}
+        ai_tf = self.signal_classifier.timeframe
+        for tf in dict.fromkeys(["M5", "H1", "H4", "D1", ai_tf]):
+            frames[tf] = self.mt5.get_rates(timeframe=tf, count=500)
+        return frames
+
+    @staticmethod
+    def _closed(df, use_closed: bool):
+        """Drop the still-forming candle so signals don't repaint intrabar."""
+        if df is None:
+            return None
+        if use_closed and len(df) > 2:
+            return df.iloc[:-1].copy()
+        return df.copy()
+
+    async def _run_cycle(self):
+        # ── Step 1: Ensure MT5 connection ────────────────────────────────
+        if not self.mt5.ensure_connected():
+            if self._cycle_count % 10 == 1:
+                logger.warning("MT5 disconnected — waiting for reconnect...")
+            self._write_heartbeat(status="MT5_OFFLINE")
+            return
+
+        now_utc = datetime.now(timezone.utc)
+        tick = self.mt5.get_current_tick()
+        account = self.mt5.get_account_info()
+        self.guardian.update_equity(account)
+
+        # ── Step 2: Market open? (weekend / stale feed) ──────────────────
+        market_open, market_msg = self.guardian.is_market_open(tick, now_utc)
+        if market_open != self._last_market_open:
+            (logger.info if market_open else logger.warning)(f"🕒 Market status: {market_msg}")
+            self._last_market_open = market_open
+        if not market_open:
+            # Nothing can fill while the market is closed — just keep DB in sync occasionally
+            if self._cycle_count % 20 == 0:
+                await self._sync_and_learn()
+            self._write_heartbeat(status="MARKET_CLOSED", extra={"reason": market_msg})
+            return
+
+        # ── Step 3: Fetch market data ────────────────────────────────────
+        use_closed = bool(self.settings.execution_params.get("use_closed_bars", True))
+        frames = self._fetch_frames()
+        df_h1_raw = frames.get("H1")
+        if df_h1_raw is None:
+            logger.warning("Failed to fetch H1 data — syncing positions only this cycle")
+            await self._sync_and_learn()
+            self._write_heartbeat(status="DATA_UNAVAILABLE")
+            return
+
+        closed = {tf: self._closed(df, use_closed) for tf, df in frames.items()}
+
+        # ── Step 4: Market regime (H4) ───────────────────────────────────
+        regime = None
+        if closed.get("H4") is not None:
+            df_h4_analyzed = self.technical.add_all_indicators(closed["H4"].copy())
+            regime = self.regime_detector.analyze(df_h4_analyzed)
+            self._last_regime = regime
+
+        # ── Step 5: AI prediction on the timeframe the model was trained on ──
+        ai_df = closed.get(self.signal_classifier.timeframe)
+        if ai_df is None:
+            ai_df = closed.get("H1")
+        ai_prediction = self.signal_classifier.predict(ai_df) if ai_df is not None else {"direction": "HOLD", "confidence": 0.0}
+
+        # ── Step 6: Economic events & sentiment ──────────────────────────
+        imminent, ev_name = self.economic_events.is_high_impact_imminent()
+        sentiment = self.sentiment_aggregator.get_signal()
+
+        # ATR per strategy timeframe (for trailing stops)
+        atr_by_strategy = {}
+        for strat, (tf, _) in _STRATEGY_FRAMES.items():
+            df_tf = closed.get(tf)
+            if df_tf is not None:
+                df_tf = self.technical.add_atr(df_tf.copy())
+                val = _atr_of(df_tf)
+                if val:
+                    atr_by_strategy[strat] = val
+        df_h1_atr = self.technical.add_atr(closed["H1"].copy()) if "atr" not in closed["H1"].columns else closed["H1"]
+        h1_atr = _atr_of(df_h1_atr) or 2.0
+
+        # ── Step 7: Entry gating ─────────────────────────────────────────
+        block_reason = self._entry_block_reason(account, tick, regime, imminent, ev_name, now_utc)
+        await self._report_block_transition(block_reason)
+
+        best_signal, best_confluence = None, None
+        if block_reason is None:
+            best_signal, best_confluence = self._evaluate_strategies(
+                closed, regime, ai_prediction, sentiment, now_utc
+            )
+
+        # ── Step 8: Execute ──────────────────────────────────────────────
+        if best_signal and best_confluence and best_confluence.should_execute:
+            self._attempted_bars[best_signal.strategy] = str(best_signal.metadata.get("_bar_time", ""))
+            result = self.trade_executor.execute_signal(
+                signal=best_signal,
+                confluence_score=best_confluence.total_score,
+                sentiment_score=sentiment.get("score", 0) if sentiment else 0,
+                ai_prediction=ai_prediction.get("direction", ""),
+                ai_confidence=ai_prediction.get("confidence", 0),
+                regime=regime.regime.value if regime else "",
+                risk_modifier=regime.position_size_modifier if regime else 1.0,
+            )
+            if result:
+                logger.success(f"🎯 Trade opened: {result}")
+                await self.telegram.send_trade_opened(result)
+
+        # ── Step 9: Manage open positions (ALWAYS runs) ──────────────────
+        await self._manage_positions(regime, ai_prediction, atr_by_strategy, imminent, ev_name,
+                                     df_h1=df_h1_atr, h1_atr=h1_atr)
+
+        # ── Step 10: Periodic snapshot + heartbeat ───────────────────────
+        if self._cycle_count % 100 == 0:
+            await self._save_performance_snapshot()
+
+        self.last_cycle_info = {
+            "regime": regime.regime.value if regime else None,
+            "ai": {"direction": ai_prediction.get("direction"), "confidence": round(float(ai_prediction.get("confidence", 0) or 0), 3)},
+            "sentiment": sentiment.get("direction") if sentiment else None,
+            "block_reason": block_reason,
+            "sessions": active_sessions(now_utc, self.settings.session_config),
+        }
+        self._write_heartbeat(status="PAUSED" if self._trading_paused else "RUNNING", extra=self.last_cycle_info)
+
+        if self._cycle_count % 10 == 0:
+            logger.debug(
+                f"Cycle #{self._cycle_count} | Regime: {regime.regime.value if regime else 'N/A'} | "
+                f"Sentiment: {sentiment.get('direction', 'N/A') if sentiment else 'N/A'} | "
+                f"Entries: {'BLOCKED — ' + block_reason if block_reason else 'open'}"
+            )
+
+    # ── Entry gate ───────────────────────────────────────────────────────
+
+    def _entry_block_reason(self, account, tick, regime, imminent, ev_name, now_utc) -> Optional[str]:
+        if self._trading_paused:
+            return "Trading paused (standby)"
+        if imminent:
+            return f"High-impact economic event imminent: {ev_name}"
+        guard = self.guardian.entry_block_reason(
+            account=account,
+            tick=tick,
+            now=now_utc,
+            max_daily_loss_pct=self.risk_manager.max_daily_loss_pct,
+        )
+        if guard:
+            return guard
+        if regime is not None and not getattr(regime, "should_trade", True):
+            why = "; ".join(regime.reasons[-1:]) if getattr(regime, "reasons", None) else regime.regime.value
+            return f"Regime filter: {why}"
+        return None
+
+    async def _report_block_transition(self, reason: Optional[str]):
+        """Log entry-block changes once (not every 30s) and alert on critical ones."""
+        if reason == self._last_block_reason:
+            return
+        prev = self._last_block_reason
+        self._last_block_reason = reason
+        if reason:
+            logger.warning(f"⛔ New entries blocked: {reason}")
+            if any(k in reason.lower() for k in _ALERT_KEYWORDS):
+                try:
+                    await self.telegram.send_risk_alert(f"New entries blocked: {reason}")
+                except Exception as e:
+                    logger.debug(f"Risk alert send failed: {e}")
+        elif prev:
+            logger.info(f"✅ Entry gate open again (was: {prev})")
+
+    # ── Strategy evaluation ──────────────────────────────────────────────
+
+    def _evaluate_strategies(self, closed: dict, regime, ai_prediction: dict, sentiment, now_utc):
+        best_signal, best_confluence = None, None
+        current_sessions = active_sessions(now_utc, self.settings.session_config)
+        allow_counter = bool(self.settings.active_mode_config.get("allow_counter_trend", False))
+
+        for strategy_name, strategy in self.strategies.items():
+            if not strategy.enabled:
+                continue
+
+            allowed_sessions = getattr(strategy, "active_sessions", [])
+            if allowed_sessions and not any(s in current_sessions for s in allowed_sessions):
+                continue
+
+            if regime and not self.regime_detector.is_strategy_recommended(strategy_name, regime):
+                continue
+
+            tf, htf = _STRATEGY_FRAMES[strategy_name]
+            df = closed.get(tf)
+            if df is None or len(df) < 60:
+                continue
+            higher_tf = closed.get(htf)
+
+            # Act at most once per closed bar per strategy
+            bar_time = str(df.index[-1])
+            if self._attempted_bars.get(strategy_name) == bar_time:
+                continue
+
+            try:
+                analysis = strategy.analyze(df.copy(), higher_tf_df=higher_tf.copy() if higher_tf is not None else None)
+                signal = strategy.generate_signal(df, analysis)
+                strategy._last_signal = signal
+            except TypeError:
+                signal = strategy.run(df)
+            except Exception as e:
+                logger.error(f"Strategy {strategy_name} failed: {e}")
+                continue
+
+            if not signal.is_actionable:
+                continue
+            signal.metadata = dict(signal.metadata or {})
+            signal.metadata["_bar_time"] = bar_time
+
+            trend_dir = regime.trend_direction if regime else "NEUTRAL"
+            regime_name = regime.regime.value if regime else "RANGING"
+            is_aligned = True
+            if regime_name != "RANGING":
+                if trend_dir == "UP" and signal.direction.value == "SELL":
+                    is_aligned = False
+                elif trend_dir == "DOWN" and signal.direction.value == "BUY":
+                    is_aligned = False
+
+            if not is_aligned and not allow_counter:
+                logger.info(
+                    f"🚫 Counter-trend signal vetoed: {signal.direction.value} {strategy_name} "
+                    f"in {regime_name} ({trend_dir} trend)"
+                )
+                continue
+
+            attention_analysis = self.attention_scorer.analyze_alignment(
+                df=df, signal_direction=signal.direction.value,
+            )
+
+            confluence = self.signal_aggregator.calculate_confluence(
+                strategy_signal=signal,
+                ai_prediction=ai_prediction,
+                sentiment=sentiment,
+                regime_analysis={
+                    "is_recommended": is_aligned,
+                    "position_modifier": regime.position_size_modifier if regime else 1.0,
+                    "regime": regime_name,
+                    "trend_direction": trend_dir,
+                    "allow_counter_trend": allow_counter,
+                    "adx": getattr(regime, "adx_value", 15.0) if regime else 15.0,
+                    "volatility": getattr(regime, "volatility_label", "NORMAL") if regime else "NORMAL",
+                },
+                attention_analysis=attention_analysis,
+                min_score=strategy.min_confluence_score,
+            )
+
+            if not confluence.should_execute:
+                continue
+
+            approved, guard_reason, penalty = self.trade_learner.screen_prospective_signal(
+                strategy_name=strategy_name,
+                direction=signal.direction.value,
+                confluence_score=confluence.total_score,
+                regime_val=regime_name,
+                sentiment_score=sentiment.get("score", 0) if sentiment else 0.0,
+            )
+            if not approved:
+                logger.warning(f"🛡️ Signal Vetoed by Mistake Guard: {guard_reason}")
+                self._attempted_bars[strategy_name] = bar_time
+                continue
+
+            effective_score = confluence.total_score - penalty
+            best_effective = getattr(best_confluence, "effective_score", None) if best_confluence else None
+            if best_confluence is None or effective_score > (best_effective if best_effective is not None else best_confluence.total_score):
+                confluence.effective_score = effective_score
+                best_signal = signal
+                best_confluence = confluence
+
+        return best_signal, best_confluence
+
+    # ── Position management ──────────────────────────────────────────────
+
+    async def _manage_positions(self, regime, ai_prediction, atr_by_strategy, imminent, ev_name,
+                                df_h1=None, h1_atr: float = 2.0):
+        try:
+            self.trailing_stop.update_all_positions(h1_atr, atr_by_strategy=atr_by_strategy)
+        except Exception as e:
+            logger.error(f"Trailing stop manager error: {e}")
+
+        if ai_prediction is not None:
+            await self._check_smart_midway_exits(
+                regime=regime,
+                ai_prediction=ai_prediction,
+                df_h1=df_h1,
+                imminent_event=imminent,
+                event_name=ev_name if imminent else "",
+            )
+            await self._check_pending_orders_validity(
+                regime=regime,
+                ai_prediction=ai_prediction,
+                imminent_event=imminent,
+                event_name=ev_name if imminent else "",
+                df_h1=df_h1,
+            )
+
+        await self._sync_and_learn()
+
+    async def _sync_and_learn(self):
+        closed_trades = self.trade_executor.sync_positions()
+        for c_trade in closed_trades:
+            try:
+                self.trade_learner.on_trade_closed(c_trade)
+            except Exception as e:
+                logger.error(f"Error running trade learning on #{c_trade.get('ticket')}: {e}")
+            await self.telegram.send_trade_closed(c_trade)
+
+    def _position_r_multiple(self, pos: dict, fallback_atr: float) -> float:
+        """Floating P&L expressed in multiples of the position's initial risk."""
+        entry = float(pos.get("price_open", 0.0))
+        price = float(pos.get("price_current", entry))
+        is_buy = pos.get("type", "BUY") == "BUY"
+        move = (price - entry) if is_buy else (entry - price)
+        rec = {}
+        try:
+            rec = self.trailing_stop._records().get(str(pos.get("ticket")), {})
+        except Exception:
+            pass
+        risk = float(rec.get("risk") or 0.0)
+        if risk <= 0:
+            sl = float(pos.get("sl") or 0.0)
+            on_loss_side = sl and ((sl < entry) if is_buy else (sl > entry))
+            risk = abs(entry - sl) if on_loss_side else max(fallback_atr * 1.5, 0.01)
+        return move / risk if risk > 0 else 0.0
 
     async def _check_smart_midway_exits(
         self,
@@ -524,63 +675,69 @@ class TradingBot:
         event_name: str = "",
     ):
         """
-        Smart Midway Exit Guardian.
-        
-        Evaluates open positions in real-time to detect thesis invalidation:
-        1. Severe Opposite AI/Technical Confluence (e.g. BUY open, but AI prediction flips to SELL with >= 70% confidence).
-        2. Market Regime Shock (e.g. sudden switch to HIGH_VOLATILITY / BREAKOUT against position direction).
-        3. Imminent High-Impact Macro Economic Event (e.g. FOMC/NFP within 5 minutes) when position is in marginal floating state.
-        4. Exhaustion Profit Locking (Price reached > 1.5 ATR profit, but prints severe reversal rejection at key level).
+        Smart Midway Exit Guardian (bot-owned positions only).
+
+        1. Imminent high-impact event: lock profit ≥ X R, or cut losers worse than −Y R.
+        2. High-conviction AI reversal (configurable strategies only — never swings
+           on short-timeframe noise).
+        3. Structural break: closed H1 candle breaks the prior bar against the
+           position while it is already > N ATR under water.
         """
+        cfg = self.settings.trading_params.get("smart_exit", {}) or {}
+        if cfg.get("enabled", True) is False:
+            return
+        ai_conf_threshold = float(cfg.get("ai_invalidation_confidence", 0.75))
+        ai_strategies = set(cfg.get("ai_invalidation_strategies", ["scalping", "day_trading"]))
+        lock_r = float(cfg.get("pre_event_lock_min_r", 0.3))
+        cut_r = float(cfg.get("pre_event_cut_loss_r", 0.5))
+        break_atr = float(cfg.get("structural_break_atr", 1.2))
+
         try:
-            positions = self.mt5.get_open_positions()
+            positions = self.mt5.get_managed_positions()
             if not positions:
                 return
 
+            atr_val = _atr_of(df_h1) or 3.0
+
             for pos in positions:
                 ticket = pos.get("ticket")
-                pos_type = pos.get("type", "BUY")  # "BUY" or "SELL"
+                pos_type = pos.get("type", "BUY")
                 entry_price = pos.get("price_open", 0.0)
                 current_price = pos.get("price_current", 0.0)
                 profit = pos.get("profit", 0.0)
+                strategy = strategy_from_comment(pos.get("comment", ""))
+                r_mult = self._position_r_multiple(pos, atr_val)
 
                 should_exit = False
                 exit_reason = ""
 
-                # Condition 1: Imminent high-impact economic shock (FOMC / NFP)
-                if imminent_event and profit > 0:
-                    should_exit = True
-                    exit_reason = f"Pre-Event Risk Lock ({event_name})"
-                elif imminent_event and profit < 0 and abs(profit) > 30.0:
-                    should_exit = True
-                    exit_reason = f"Pre-Event Adverse Cut ({event_name})"
+                # 1. Imminent high-impact economic shock
+                if imminent_event:
+                    if r_mult >= lock_r:
+                        should_exit, exit_reason = True, f"Pre-Event Risk Lock ({event_name}) at {r_mult:+.2f}R"
+                    elif r_mult <= -cut_r:
+                        should_exit, exit_reason = True, f"Pre-Event Adverse Cut ({event_name}) at {r_mult:+.2f}R"
 
-                # Condition 2: High-Conviction AI Reversal Invalidation
-                ai_dir = ai_prediction.get("direction", "")
-                ai_conf = ai_prediction.get("confidence", 0.0)
-                if pos_type == "BUY" and ai_dir == "SELL" and ai_conf >= 0.70:
-                    should_exit = True
-                    exit_reason = f"AI Invalidation: SELL conviction {ai_conf:.1%}"
-                elif pos_type == "SELL" and ai_dir == "BUY" and ai_conf >= 0.70:
-                    should_exit = True
-                    exit_reason = f"AI Invalidation: BUY conviction {ai_conf:.1%}"
+                # 2. High-conviction AI reversal
+                if not should_exit and strategy in ai_strategies:
+                    ai_dir = ai_prediction.get("direction", "")
+                    ai_conf = float(ai_prediction.get("confidence", 0.0) or 0.0)
+                    if ai_conf >= ai_conf_threshold and (
+                        (pos_type == "BUY" and ai_dir == "SELL") or (pos_type == "SELL" and ai_dir == "BUY")
+                    ):
+                        should_exit, exit_reason = True, f"AI Invalidation: {ai_dir} conviction {ai_conf:.0%}"
 
-                # Condition 3: Structural Technical Reversal Breakdown
-                if df_h1 is not None and len(df_h1) > 2:
+                # 3. Structural breakdown on closed H1 bars
+                if not should_exit and df_h1 is not None and len(df_h1) > 2 and profit < 0:
                     latest_bar = df_h1.iloc[-1]
                     prev_bar = df_h1.iloc[-2]
-                    atr_val = float(latest_bar.get("atr", 3.0)) if "atr" in latest_bar else 3.0
-                    
-                    if pos_type == "BUY" and latest_bar["close"] < prev_bar["low"] and profit < 0:
-                        if (entry_price - current_price) > (1.2 * atr_val):
-                            should_exit = True
-                            exit_reason = f"Structural Breakdown: Price lost prior swing low by 1.2 ATR"
-                    elif pos_type == "SELL" and latest_bar["close"] > prev_bar["high"] and profit < 0:
-                        if (current_price - entry_price) > (1.2 * atr_val):
-                            should_exit = True
-                            exit_reason = f"Structural Breakdown: Price broke prior swing high by 1.2 ATR"
+                    if pos_type == "BUY" and latest_bar["close"] < prev_bar["low"]:
+                        if (entry_price - current_price) > (break_atr * atr_val):
+                            should_exit, exit_reason = True, f"Structural Breakdown: lost prior low by {break_atr} ATR"
+                    elif pos_type == "SELL" and latest_bar["close"] > prev_bar["high"]:
+                        if (current_price - entry_price) > (break_atr * atr_val):
+                            should_exit, exit_reason = True, f"Structural Breakdown: broke prior high by {break_atr} ATR"
 
-                # Execute Early Protective Exit
                 if should_exit:
                     logger.warning(
                         f"🛡️ SMART MIDWAY EXIT TRIGGERED | Ticket #{ticket} ({pos_type}) | "
@@ -594,9 +751,9 @@ class TradingBot:
                                 f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                                 f"• Ticket: <code>#{ticket}</code> ({pos_type})\n"
                                 f"• Exit Price: <b>${current_price:,.2f}</b>\n"
-                                f"• P&L: <b>{'🟢' if profit >= 0 else '🔴'} ${profit:+,.2f}</b>\n"
+                                f"• P&L: <b>{'🟢' if profit >= 0 else '🔴'} ${profit:+,.2f}</b> ({r_mult:+.2f}R)\n"
                                 f"• Reason: <i>{exit_reason}</i>\n"
-                                f"<i>Early protective closure executed midway to safeguard capital before full SL hit.</i>"
+                                f"<i>Early protective closure executed to safeguard capital before full SL hit.</i>"
                             )
                         except Exception as e:
                             logger.error(f"Error sending smart exit Telegram message: {e}")
@@ -609,27 +766,28 @@ class TradingBot:
         ai_prediction: dict,
         imminent_event: bool = False,
         event_name: str = "",
-        df_h1 = None,
+        df_h1=None,
     ):
         """
-        Autonomous Pending Order Guardian.
+        Autonomous Pending Order Guardian (bot-owned orders only).
 
-        Continuously monitors scheduled limit/stop orders:
-        1. Cancels pending orders if high-impact news shock (FOMC/NFP) is imminent.
-        2. Cancels pending orders if AI directional prediction strongly contradicts them (e.g. BUY_LIMIT vs 70%+ SELL).
-        3. Cancels pending orders if market regime shifts to hostile volatility or adverse breakout.
-        4. Cancels stale orders that have sat unfilled for > 24 hours.
+        1. Cancels pending orders if a high-impact event is imminent.
+        2. Cancels if the AI strongly contradicts the order direction.
+        3. Cancels BUY orders during a high-volatility down-cascade (and vice versa).
+        4. Cancels stale orders unfilled for > 24 hours.
         """
         try:
-            pending_orders = self.mt5.get_pending_orders()
+            pending_orders = [o for o in self.mt5.get_pending_orders() if self.mt5.is_managed(o)]
             if not pending_orders:
                 return
 
             now_utc = datetime.now(timezone.utc)
+            ai_dir = ai_prediction.get("direction", "")
+            ai_conf = float(ai_prediction.get("confidence", 0.0) or 0.0)
 
             for ord_data in pending_orders:
                 ticket = ord_data.get("ticket")
-                ord_type = ord_data.get("type", "")  # "BUY_LIMIT", "SELL_LIMIT", etc.
+                ord_type = ord_data.get("type", "")
                 target_price = ord_data.get("price", 0.0)
                 ord_time = ord_data.get("time")
 
@@ -639,47 +797,35 @@ class TradingBot:
                 is_buy_order = "BUY" in ord_type.upper()
                 is_sell_order = "SELL" in ord_type.upper()
 
-                # Condition 1: Imminent high-impact macro event shock
                 if imminent_event:
-                    should_cancel = True
-                    cancel_reason = f"Macro Event Protection: {event_name} imminent"
+                    should_cancel, cancel_reason = True, f"Macro Event Protection: {event_name} imminent"
 
-                # Condition 2: High-conviction AI Directional Invalidation
-                ai_dir = ai_prediction.get("direction", "")
-                ai_conf = ai_prediction.get("confidence", 0.0)
                 if is_buy_order and ai_dir == "SELL" and ai_conf >= 0.70:
-                    should_cancel = True
-                    cancel_reason = f"AI Invalidation: SELL conviction {ai_conf:.1%}"
+                    should_cancel, cancel_reason = True, f"AI Invalidation: SELL conviction {ai_conf:.1%}"
                 elif is_sell_order and ai_dir == "BUY" and ai_conf >= 0.70:
-                    should_cancel = True
-                    cancel_reason = f"AI Invalidation: BUY conviction {ai_conf:.1%}"
+                    should_cancel, cancel_reason = True, f"AI Invalidation: BUY conviction {ai_conf:.1%}"
 
-                # Condition 3: Regime Invalidation (Hostile Volatility / Adverse Crash)
-                if regime and regime.regime.value in ["HIGH_VOLATILITY"]:
-                    if is_buy_order and df_h1 is not None and len(df_h1) > 1:
-                        last_c = df_h1["close"].iloc[-1]
-                        prev_c = df_h1["close"].iloc[-2]
-                        if last_c < prev_c:
-                            should_cancel = True
-                            cancel_reason = "Regime Shock: High volatility cascade against limit"
+                if regime and regime.regime.value == "HIGH_VOLATILITY" and df_h1 is not None and len(df_h1) > 1:
+                    last_c = df_h1["close"].iloc[-1]
+                    prev_c = df_h1["close"].iloc[-2]
+                    if is_buy_order and last_c < prev_c:
+                        should_cancel, cancel_reason = True, "Regime Shock: High volatility cascade against limit"
+                    elif is_sell_order and last_c > prev_c:
+                        should_cancel, cancel_reason = True, "Regime Shock: High volatility squeeze against limit"
 
-                # Condition 4: Order Staling (Unfilled for > 24 hours)
                 if ord_time:
                     if ord_time.tzinfo is None:
                         ord_time = ord_time.replace(tzinfo=timezone.utc)
                     age_hours = (now_utc - ord_time).total_seconds() / 3600.0
                     if age_hours >= 24.0:
-                        should_cancel = True
-                        cancel_reason = f"Order Stale: Unfilled for {age_hours:.1f} hours"
+                        should_cancel, cancel_reason = True, f"Order Stale: Unfilled for {age_hours:.1f} hours"
 
-                # Execute Autonomous Order Cancellation
                 if should_cancel:
                     logger.warning(
                         f"🛡️ PENDING ORDER GUARDIAN CANCELLED | Order #{ticket} ({ord_type} @ {target_price}) | "
                         f"Reason: {cancel_reason}"
                     )
-                    success = self.mt5.cancel_order(ticket)
-                    if success:
+                    if self.mt5.cancel_order(ticket):
                         try:
                             await self.telegram.send_message(
                                 f"🛡️ <b>AUTONOMOUS ORDER CANCELLED</b>\n"
@@ -695,94 +841,98 @@ class TradingBot:
         except Exception as e:
             logger.error(f"Error in _check_pending_orders_validity: {e}")
 
+    # ── Background jobs ──────────────────────────────────────────────────
+
     async def _retrain_model_task(self):
-        """Asynchronous background task to retrain XGBoost model on latest market candles."""
-        try:
-            from scripts.train_ai import run_training_pipeline
-            logger.info("🧠 Scheduled periodic AI model retraining started...")
-            await asyncio.to_thread(run_training_pipeline, "M15", 10000)
-            self.signal_classifier.load_model()
-            logger.success("✅ Scheduled AI model retraining completed & reloaded")
-        except Exception as e:
-            logger.error(f"Error during scheduled model retraining: {e}")
+        """Periodically retrain the AI model on the bot's own MT5 session (never disconnects it)."""
+        if self._retrain_lock.locked():
+            logger.info("Model retrain already running — skipping overlapping trigger")
+            return
+        async with self._retrain_lock:
+            try:
+                logger.info("🤖 Periodic AI model retrain task triggered...")
+                from scripts.train_ai import run_training_pipeline
+                metrics = await asyncio.to_thread(
+                    run_training_pipeline,
+                    timeframe=self.signal_classifier.timeframe,
+                    count=10000,
+                    connector=self.mt5,
+                )
+                if isinstance(metrics, dict) and metrics.get("promoted"):
+                    self.signal_classifier.load_model()
+                    logger.success(
+                        f"✅ Retrained model promoted | balanced acc "
+                        f"{metrics.get('balanced_accuracy', 0):.2%} (was {metrics.get('deployed_balanced_accuracy')})"
+                    )
+                else:
+                    logger.info("Retrain finished — deployed model kept (new model was not better)")
+            except Exception as e:
+                logger.error(f"Error in periodic AI model retraining task: {e}")
 
     async def _process_news(self):
-        """Fetch and analyze news with strict deduplication."""
-        try:
-            articles = await self.news_fetcher.fetch_all_news()
-            if not articles:
-                return
+        """Fetch and analyze news with strict deduplication (never runs concurrently)."""
+        if self._news_lock.locked():
+            return
+        async with self._news_lock:
+            try:
+                articles = await self.news_fetcher.fetch_all_news()
+                if not articles:
+                    return
 
-            for article in articles[:5]:   # Process top 5 most recent for fast responsiveness
-                headline = article.get("headline", "")
-                url = article.get("url", "")
+                for article in articles[:5]:
+                    headline = article.get("headline", "")
+                    url = article.get("url", "")
 
-                # Guard: skip if already recorded in database or processed
-                if crud.is_news_already_saved(headline, url):
-                    logger.debug(f"Skipping already recorded news: {headline[:60]}")
-                    continue
+                    if crud.is_news_already_saved(headline, url):
+                        logger.debug(f"Skipping already recorded news: {headline[:60]}")
+                        continue
 
-                analysis = await self.news_analyzer.analyze_article(article)
+                    analysis = await self.news_analyzer.analyze_article(article)
 
-                # Add to sentiment aggregator
-                self.sentiment_aggregator.add_sentiment(
-                    score=analysis["combined_score"],
-                    impact_level=analysis["impact_level"],
-                    published_at=article.get("published_at"),
-                )
-
-                # Save to database
-                crud.save_news_event(
-                    source=article.get("source", ""),
-                    headline=headline,
-                    summary=article.get("summary", ""),
-                    url=url,
-                    sentiment=analysis["sentiment"],
-                    sentiment_score=analysis["combined_score"],
-                    finbert_score=analysis["finbert"]["score"],
-                    gemini_score=analysis.get("gemini", {}).get("score", 0),
-                    gemini_analysis=analysis.get("gemini", {}).get("analysis", ""),
-                    impact_level=analysis["impact_level"],
-                    published_at=article.get("published_at"),
-                )
-
-                # Pause trading for HIGH impact news (only for fresh news within 30 min)
-                pub_time = article.get("published_at")
-                is_fresh = True
-                if pub_time:
-                    try:
-                        from datetime import datetime, timezone
-                        if not pub_time.tzinfo:
-                            pub_time = pub_time.replace(tzinfo=timezone.utc)
-                        age_min = (datetime.now(timezone.utc) - pub_time).total_seconds() / 60
-                        if age_min > 30:
-                            is_fresh = False
-                    except Exception:
-                        pass
-
-                if analysis["impact_level"] == "HIGH" and is_fresh:
-                    logger.warning(
-                        f"⚠️ HIGH IMPACT NEWS: {headline[:80]}"
-                    )
-                    self.regime_detector.set_news_pause(True)
-
-                    # Notify via Telegram
-                    await self.telegram.send_news_alert(
-                        headline=headline,
-                        sentiment=analysis["sentiment"],
-                        impact=analysis["impact_level"],
+                    self.sentiment_aggregator.add_sentiment(
                         score=analysis["combined_score"],
+                        impact_level=analysis["impact_level"],
+                        published_at=article.get("published_at"),
                     )
 
-                    # Schedule resume after pause period
-                    pause_minutes = self.settings.news_params.get("high_impact_pause_minutes", 30)
-                    asyncio.get_event_loop().call_later(
-                        pause_minutes * 60,
-                        lambda: self.regime_detector.set_news_pause(False),
+                    crud.save_news_event(
+                        source=article.get("source", ""),
+                        headline=headline,
+                        summary=article.get("summary", ""),
+                        url=url,
+                        sentiment=analysis["sentiment"],
+                        sentiment_score=analysis["combined_score"],
+                        finbert_score=analysis["finbert"]["score"],
+                        gemini_score=analysis.get("gemini", {}).get("score", 0),
+                        gemini_analysis=analysis.get("gemini", {}).get("analysis", ""),
+                        impact_level=analysis["impact_level"],
+                        published_at=article.get("published_at"),
                     )
 
-        except Exception as e:
-            logger.error(f"News processing error: {e}")
+                    pub_time = article.get("published_at")
+                    is_fresh = True
+                    if pub_time:
+                        try:
+                            if not pub_time.tzinfo:
+                                pub_time = pub_time.replace(tzinfo=timezone.utc)
+                            age_min = (datetime.now(timezone.utc) - pub_time).total_seconds() / 60
+                            is_fresh = age_min <= 30
+                        except Exception:
+                            pass
+
+                    if analysis["impact_level"] == "HIGH" and is_fresh:
+                        logger.warning(f"⚠️ HIGH IMPACT NEWS: {headline[:80]}")
+                        pause_minutes = self.settings.news_params.get("high_impact_pause_minutes", 30)
+                        # Deadline-based pause: a later headline extends, an earlier timer never cuts it short
+                        self.guardian.pause_entries(pause_minutes, f"High-impact news: {headline[:60]}")
+                        await self.telegram.send_news_alert(
+                            headline=headline,
+                            sentiment=analysis["sentiment"],
+                            impact=analysis["impact_level"],
+                            score=analysis["combined_score"],
+                        )
+            except Exception as e:
+                logger.error(f"News processing error: {e}")
 
     async def _save_performance_snapshot(self):
         """Save periodic performance metrics."""
@@ -805,10 +955,8 @@ class TradingBot:
                 win_rate=stats["win_rate"],
                 profit_factor=stats["profit_factor"],
             )
-
         except Exception as e:
             logger.error(f"Performance snapshot error: {e}")
-
 
     async def _send_daily_summary_task(self):
         """Send end-of-day summary to Telegram."""
@@ -829,15 +977,25 @@ class TradingBot:
         except Exception as e:
             logger.error(f"Daily summary task error: {e}")
 
-    async def _retrain_model_task(self):
-        """Periodically retrain AI model on latest historical MT5 market data."""
-        try:
-            logger.info("🤖 Periodic AI model retrain task triggered...")
-            from scripts.train_ai import run_training_pipeline
-            metrics = await asyncio.to_thread(run_training_pipeline, timeframe="M15", count=10000)
-            self.signal_classifier.load_model()
-            acc = metrics.get("accuracy", 0.0) if isinstance(metrics, dict) else 0.0
-            logger.success(f"✅ Periodic AI model retraining complete! Accuracy: {acc:.2%}")
-        except Exception as e:
-            logger.error(f"Error in periodic AI model retraining task: {e}")
+    # ── Heartbeat ────────────────────────────────────────────────────────
 
+    def _write_heartbeat(self, status: str, extra: Optional[dict] = None):
+        """Atomically write a small status file for the dashboard / external watchdogs."""
+        try:
+            payload = {
+                "status": status,
+                "cycle": self._cycle_count,
+                "time": datetime.now(timezone.utc).isoformat(),
+                "pid": os.getpid(),
+                "paused": bool(self._trading_paused),
+                "mode": self.settings.active_mode,
+            }
+            if extra:
+                payload.update(extra)
+            HEARTBEAT_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = HEARTBEAT_FILE.with_suffix(".json.tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, default=str)
+            os.replace(tmp, HEARTBEAT_FILE)
+        except Exception as e:
+            logger.debug(f"Heartbeat write failed: {e}")

@@ -295,6 +295,20 @@
             tg.expand();
         }
 
+        // Every API call is authenticated with Telegram's signed initData
+        // (verified server-side against the bot token + authorized user IDs).
+        (function installTelegramFetch() {
+            const nativeFetch = window.fetch.bind(window);
+            window.fetch = function (url, options = {}) {
+                const opts = Object.assign({ credentials: 'same-origin' }, options);
+                opts.headers = Object.assign({
+                    'X-Requested-With': 'XMLHttpRequest',
+                    'X-Telegram-Init-Data': (tg && tg.initData) || ''
+                }, options.headers || {});
+                return nativeFetch(url, opts);
+            };
+        })();
+
         async function fetchMetrics() {
             try {
                 const res = await fetch('/api/account');
