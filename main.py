@@ -6,6 +6,7 @@ Usage:
     python main.py --train      # Train AI models first, then start
     python main.py --backtest   # Run backtesting only
     python main.py --dashboard  # Start web dashboard only
+    python main.py --healthcheck  # Print live bot heartbeat & safety status (exit 1 if stale)
 """
 
 import argparse
@@ -79,12 +80,38 @@ def parse_args():
         help="Start bot in standby mode (Telegram active, trading paused until started via Telegram)",
     )
     parser.add_argument(
-        "--demo",
+        "--healthcheck",
         action="store_true",
-        default=True,
-        help="Run in demo mode (default: True)",
+        help="Print the running bot's heartbeat and guardian status, exit 1 if stale",
     )
     return parser.parse_args()
+
+
+def run_healthcheck(max_age_seconds: int = 180) -> int:
+    """Read data/heartbeat.json written by the live bot. Exit code 0 = healthy."""
+    import json
+    from datetime import datetime, timezone
+    from config.settings import DATA_DIR
+
+    hb_path = DATA_DIR / "heartbeat.json"
+    if not hb_path.exists():
+        print("❌ No heartbeat file — the bot has not run yet (or data/ was cleared).")
+        return 1
+    try:
+        hb = json.loads(hb_path.read_text(encoding="utf-8"))
+        ts = datetime.fromisoformat(hb["time"])
+        age = (datetime.now(timezone.utc) - ts).total_seconds()
+    except Exception as e:
+        print(f"❌ Heartbeat unreadable: {e}")
+        return 1
+    healthy = age <= max_age_seconds and hb.get("status") not in ("STOPPED", "ERROR")
+    print(f"{'✅' if healthy else '❌'} status={hb.get('status')} cycle={hb.get('cycle')} age={age:.0f}s mode={hb.get('mode')}")
+    if hb.get("block_reason"):
+        print(f"   entries blocked: {hb['block_reason']}")
+    guardian_file = DATA_DIR / "guardian_state.json"
+    if guardian_file.exists():
+        print(f"   guardian: {guardian_file.read_text(encoding='utf-8').strip()}")
+    return 0 if healthy else 1
 
 
 async def train_models():
@@ -104,7 +131,8 @@ async def train_models():
 
     try:
         from scripts.train_ai import run_training_pipeline
-        run_training_pipeline(timeframe="M15", count=3000)
+        # Reuse this connector — the training pipeline must not shut it down
+        run_training_pipeline(count=10000, connector=mt5)
 
         # Optional LSTM if TensorFlow is installed
         try:
@@ -193,6 +221,9 @@ def run_backtest():
 
 def main():
     args = parse_args()
+
+    if args.healthcheck:
+        sys.exit(run_healthcheck())
 
     if args.dashboard:
         start_dashboard()

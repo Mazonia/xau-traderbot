@@ -567,6 +567,7 @@ class MT5Connector:
                 "tp": order.tp,
                 "time": datetime.fromtimestamp(order.time_setup, tz=timezone.utc),
                 "comment": order.comment,
+                "magic": getattr(order, "magic", 0),
             }
             for order in orders
         ]
@@ -604,7 +605,7 @@ class MT5Connector:
         sl: float = 0.0,
         tp: float = 0.0,
         comment: str = "XAUUSD_AI_BOT",
-        magic: int = 123456,
+        magic: int | None = None,
     ) -> dict | None:
         """
         Send a market order (BUY or SELL).
@@ -624,7 +625,13 @@ class MT5Connector:
         if not self.ensure_connected():
             return None
 
+        if magic is None:
+            magic = self.settings.magic_number
         symbol = symbol or self.settings.symbol
+        volume = self.normalize_volume(volume, symbol)
+        if volume <= 0:
+            logger.error(f"Refusing order: normalized volume is 0 for {symbol}")
+            return None
         tick = mt5.symbol_info_tick(symbol)
         if tick is None or getattr(tick, 'bid', 0.0) == 0.0:
             mt5.symbol_select(symbol, True)
@@ -699,7 +706,7 @@ class MT5Connector:
         sl: float = 0.0,
         tp: float = 0.0,
         comment: str = "XAUUSD_AI_PENDING",
-        magic: int = 123456,
+        magic: int | None = None,
     ) -> dict | None:
         """
         Send a pending order (BUY_LIMIT, SELL_LIMIT, BUY_STOP, SELL_STOP).
@@ -720,7 +727,13 @@ class MT5Connector:
         if not self.ensure_connected():
             return None
 
+        if magic is None:
+            magic = self.settings.magic_number
         symbol = symbol or self.settings.symbol
+        volume = self.normalize_volume(volume, symbol)
+        if volume <= 0:
+            logger.error(f"Refusing pending order: normalized volume is 0 for {symbol}")
+            return None
         type_map = {
             "BUY_LIMIT": mt5.ORDER_TYPE_BUY_LIMIT,
             "SELL_LIMIT": mt5.ORDER_TYPE_SELL_LIMIT,
@@ -839,8 +852,10 @@ class MT5Connector:
             return False
 
         position = positions[0]
-        close_volume = volume if volume else position.volume
         symbol = position.symbol
+        close_volume = position.volume
+        if volume:
+            close_volume = min(position.volume, self.normalize_volume(volume, symbol))
 
         # Determine close order type (opposite of position) with null-safe tick check
         tick = mt5.symbol_info_tick(symbol)
@@ -908,6 +923,82 @@ class MT5Connector:
                 closed += 1
         logger.info(f"Closed {closed}/{len(positions)} positions")
         return closed
+
+    # ── Helpers: volume, risk, ownership ─────────────────────────────────
+
+    def normalize_volume(self, volume: float, symbol: str | None = None) -> float:
+        """Floor a lot size to the broker's volume step and clamp to [min, max]."""
+        try:
+            info = mt5.symbol_info(symbol or self.settings.symbol)
+        except Exception:
+            info = None
+        step = float(getattr(info, "volume_step", 0.01) or 0.01) if info else 0.01
+        vmin = float(getattr(info, "volume_min", 0.01) or 0.01) if info else 0.01
+        vmax = float(getattr(info, "volume_max", 100.0) or 100.0) if info else 100.0
+        try:
+            vol = float(volume)
+        except (TypeError, ValueError):
+            return 0.0
+        if vol <= 0:
+            return 0.0
+        steps = int((vol + 1e-9) / step)
+        vol = round(steps * step, 8)
+        if vol < vmin:
+            vol = vmin
+        return round(min(vol, vmax), 2)
+
+    @synchronized
+    def calc_loss_for_volume(
+        self,
+        direction: str,
+        volume: float,
+        entry_price: float,
+        stop_loss: float,
+        symbol: str | None = None,
+    ) -> float | None:
+        """
+        Exact money lost (positive number, account currency) if a position of
+        ``volume`` lots hits ``stop_loss``. Uses the broker's own calculator so
+        contract size, tick value and account currency are all correct.
+        """
+        symbol = symbol or self.settings.symbol
+        order_type = mt5.ORDER_TYPE_BUY if direction.upper() == "BUY" else mt5.ORDER_TYPE_SELL
+        try:
+            profit = mt5.order_calc_profit(order_type, symbol, float(volume), float(entry_price), float(stop_loss))
+            if profit is None:
+                return None
+            return abs(float(profit))
+        except Exception as e:
+            logger.debug(f"order_calc_profit unavailable: {e}")
+            return None
+
+    def is_managed(self, item: dict) -> bool:
+        """
+        Whether the bot is allowed to manage (trail / auto-close / cancel) a
+        position or pending order. By default only orders stamped with the
+        bot's magic number on the bot's symbol are touched — manual trades and
+        other EAs are left alone. Set execution.manage_external_positions: true
+        to manage everything on the bot's symbol.
+        """
+        symbol = self.settings.symbol
+        item_symbol = item.get("symbol") or symbol
+        if item_symbol != symbol:
+            return False
+        if self.settings.execution_params.get("manage_external_positions", False):
+            return True
+        return int(item.get("magic", 0) or 0) == int(self.settings.magic_number)
+
+    def get_managed_positions(self) -> list[dict]:
+        return [p for p in self.get_open_positions() if self.is_managed(p)]
+
+    def get_symbol_ticker(self, symbol: str | None = None) -> dict | None:
+        """Tick with a ``spread_pips`` field (used by the Telegram Mini App)."""
+        tick = self.get_current_tick(symbol)
+        if not tick:
+            return None
+        tick = dict(tick)
+        tick["spread_pips"] = round((tick["ask"] - tick["bid"]) * 10, 1)
+        return tick
 
     # ── Context Manager ──────────────────────────────────────────────────
 

@@ -56,6 +56,23 @@ An institutional-grade, capital-preserving autonomous AI trading bot designed fo
 
 ## 🌟 Key Features & Innovations
 
+### 🛡️ 0. Safety Guardian, Secure Dashboard & Execution Integrity (v4.0)
+A persisted, account-level safety layer every new trade must pass — and it survives restarts:
+- **Kill switch**: `/killswitch on|off` in Telegram, the dashboard API, or simply create `data/KILL_SWITCH`. Blocks all new entries; open positions are still managed.
+- **Equity-based daily loss limit**: measured from the day's starting equity *including floating P&L*, locks entries until the next UTC day.
+- **Persisted peak-equity drawdown**: halves size at 5 %, suspends entries at 10 % (no longer reset by a restart).
+- **Loss-streak circuit breaker**: 3 consecutive losses → 90-minute cool-down (configurable).
+- **Market-aware**: weekend / stale-feed detection, configurable rollover window, Friday pre-weekend cut-off.
+- **Regime filter enforced**: the regime detector's "don't trade" verdicts (news pause, high-vol chop) are now honoured in every mode.
+- **Closed-candle signals**: strategies evaluate completed bars only (no intrabar repainting) and act at most once per bar.
+- **Live-price re-anchoring**: SL/TP are shifted to the actual fill price (risk:reward preserved) and entries are skipped if price has already run away from the setup.
+- **Broker-exact sizing**: lot size uses MT5's own profit calculator, floors to the volume step, and refuses trades where even the minimum lot would massively exceed the risk budget.
+- **Restart-safe trailing stops**: trail only after breakeven, per-strategy ATR, persisted bookkeeping (no repeated partial closes after a restart), broker stop-level aware.
+- **Ownership-aware management**: trailing / smart exits / pending-order guardian only touch the bot's own orders (magic number) — your manual trades are left alone.
+- **Safer AI retraining**: model fed the timeframe it was trained on, purged validation, atomic model writes, and a promotion gate that never replaces a better model with a worse one.
+- **Secure dashboard**: login required (HMAC session cookie, SameSite=Strict), CSRF protection, login rate-limiting, Telegram Mini App requests verified via signed `initData`.
+- **Health monitoring**: heartbeat file, `/api/health`, `/health` in Telegram and `python main.py --healthcheck`.
+
 ### ⚡ 1. Execution Pipeline Integrity & Livelock Prevention (v3.2)
 Engineered to guarantee continuous, deadlock-free execution in all market environments:
 - **Proportional Neutral Feed Scaling**: Eliminates mathematical deadlocks when AI prediction is `HOLD` or news sentiment is neutral. Dynamically scales confluence target (from 50.0 to ~42.5), allowing strong technical setups to execute cleanly without artificial stalls.
@@ -258,7 +275,7 @@ The bot incorporates economic calendar RSS feeds out-of-the-box. You can optiona
   - Claim a free key at [Alpha Vantage](https://www.alphavantage.co/support/#api-key).
 
 ### 5. Web Dashboard Credentials
-Used to protect the local/remote FastAPI monitoring web portal:
+**Required** — every dashboard page and API call needs a login session. If `DASHBOARD_PASSWORD` is empty a random one-time password is printed to the console at start-up. Use 12+ characters.
 
 - **`DASHBOARD_SECRET_KEY`**: Set a strong random string (e.g., generated with `python -c "import secrets; print(secrets.token_hex(32))"`).
 - **`DASHBOARD_USERNAME`**: Default is `admin` (or any custom username).
@@ -346,20 +363,24 @@ python main.py
 - **Toggle MetaTrader 5 Terminal Visibility**: Double-click `toggle_mt5.bat` or send `/show_mt5` / `/hide_mt5` from Telegram to toggle MT5 charts visible or hidden on your desktop.
 
 ### Retrain XGBoost AI Model
-To fetch fresh M5/M15 historical data from MT5 and train the XGBoost classifier on 10,000 candles:
+To fetch fresh historical data from MT5 (timeframe from `ai.timeframe`, default M15) and train the XGBoost classifier on 10,000 candles:
 ```bash
-python scripts/train_ai.py
+python scripts/train_ai.py            # only promoted if it beats the deployed model
+python scripts/train_ai.py 10000 M15 --force   # replace the deployed model unconditionally
 ```
+
+### Health Check & Kill Switch
+```bash
+python main.py --healthcheck   # prints heartbeat + guardian state, exit code 1 if the bot is stale
+```
+Create an empty file `data/KILL_SWITCH` (or send `/killswitch on` in Telegram) to stop all new entries immediately.
 
 ### Run Diagnostic System Audit & Automated Tests
 To run the automated test suite verifying trading rules, regime detection, risk management, and security:
 ```bash
 python -m pytest tests/ -v
 ```
-To test MT5 connectivity, Gemini LLM API, News Deduplication, Web Dashboard, and Self-Attention Engine:
-```bash
-python audit_full_system.py
-```
+The suite runs fully isolated: it uses a temporary database and config copy and blanks every credential, so it is safe to run while the live bot is trading.
 
 ### 🔬 Run Multi-Timeframe Historical Backtests
 Simulate trading strategies on real historical MT5 price action with higher-timeframe trend confirmation:
@@ -378,12 +399,18 @@ python scripts/run_recent_backtest.py
 | Command | Description |
 | :--- | :--- |
 | `/start` | Launch interactive menu and main dashboard overview |
-| `/status` | Check live bot operational health, open trades, and MT5 connection |
-| `/regime` | View real-time Market Regime, Volatility, and Self-Attention score |
-| `/balance` | View Account Equity, Free Margin, and Floating P&L |
-| `/closeall` | Immediately emergency close all open positions |
-| `/cancelall` | Cancel all active pending limit/stop orders |
-| `/help` | View help and command reference |
+| `/startbot` · `/stopbot` | Resume / pause automated entries (positions stay managed) |
+| `/status` | Account balance, equity, margin and bot state |
+| `/positions` | Open positions with per-trade close buttons |
+| `/health` | Safety guardian: drawdown, daily loss, loss streak, pauses, market status |
+| `/killswitch on\|off` | Block / allow all new entries (persists across restarts) |
+| `/signal` | Live signal & confluence breakdown |
+| `/regime` | Market regime, volatility and recommended strategies |
+| `/mode` | Switch Safe / Moderate / Aggressive profile |
+| `/risk`, `/setlot`, `/setrisk` | Position sizing controls |
+| `/pnl` · `/trades` · `/news` · `/learning` · `/price` | Reporting |
+| `/closeall` | Emergency close all open positions (with confirmation) |
+| `/help` | Command reference |
 
 ---
 

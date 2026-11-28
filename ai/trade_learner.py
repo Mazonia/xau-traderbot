@@ -516,17 +516,23 @@ class TradeLearner:
         direction = str(trade_data.get("direction") or trade_data.get("order_type") or "").upper()
         sentiment_score = float(trade_data.get("sentiment_score", 0.0))
 
+        ai_agreed = (direction == "BUY" and ai_pred in ("BUY", "BULLISH", "BULL")) or (
+            direction == "SELL" and ai_pred in ("SELL", "BEARISH", "BEAR")
+        )
+
         if outcome == "WIN":
-            if (direction == "BUY" and "BULL" in ai_pred) or (direction == "SELL" and "BEAR" in ai_pred):
+            if ai_agreed:
                 self.component_weights["ai_prediction"] = min(35.0, self.component_weights["ai_prediction"] + 0.5)
             if (direction == "BUY" and sentiment_score > 0.1) or (direction == "SELL" and sentiment_score < -0.1):
                 self.component_weights["sentiment"] = min(30.0, self.component_weights["sentiment"] + 0.5)
         elif outcome == "LOSS":
-            # If AI predicted wrong direction, penalize slightly
-            if (direction == "BUY" and "BULL" in ai_pred) or (direction == "SELL" and "BEAR" in ai_pred):
+            # AI backed a losing trade — penalize slightly
+            if ai_agreed:
                 self.component_weights["ai_prediction"] = max(15.0, self.component_weights["ai_prediction"] - 0.4)
             # Increase regime weight during losses to favor stricter regime filtering
             self.component_weights["regime"] = min(25.0, self.component_weights["regime"] + 0.5)
+            # Technical weight decays slowly too, so regime cannot drift up unopposed
+            self.component_weights["technical"] = max(30.0, self.component_weights["technical"] - 0.2)
 
         # Normalize weights back to exactly 100%
         total = sum(self.component_weights.values())
@@ -748,7 +754,16 @@ class TradeLearner:
             if not global_state:
                 return {"status": "no_data"}
 
-            global_mults = global_state.get("strategy_multipliers", {})
+            global_mults = global_state.get("strategy_multipliers", {}) or {}
+            # Never trust remote values blindly — clamp to a sane band
+            safe_mults = {}
+            for k, v in global_mults.items():
+                if k in ("scalping", "day_trading", "swing_trading"):
+                    try:
+                        safe_mults[k] = min(1.5, max(0.5, float(v)))
+                    except (TypeError, ValueError):
+                        continue
+            global_mults = safe_mults
             if global_mults:
                 self.strategy_multipliers = self.federated_sync.blend_multipliers(
                     self.strategy_multipliers,
@@ -756,7 +771,7 @@ class TradeLearner:
                 )
 
             # Merge global mistake memories into local memory guard
-            global_mistakes = global_state.get("global_mistakes", [])
+            global_mistakes = [m for m in (global_state.get("global_mistakes", []) or []) if isinstance(m, dict)][:50]
             existing_signatures = {
                 f"{m.get('strategy')}_{m.get('direction')}_{m.get('regime')}_{m.get('trap_type')}"
                 for m in self.mistake_memory

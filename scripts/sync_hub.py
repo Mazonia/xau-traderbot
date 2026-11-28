@@ -9,6 +9,7 @@ Aggregates telemetry and federated learning across all distributed bot instances
 """
 
 import os
+import hmac
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -58,7 +59,7 @@ def verify_secret(authorization: Optional[str] = Header(None)):
         if not authorization or not authorization.startswith("Bearer "):
             raise HTTPException(status_code=401, detail="Missing or invalid authorization header")
         token = authorization.split("Bearer ")[1].strip()
-        if token != API_SECRET:
+        if not hmac.compare_digest(token.encode("utf-8"), API_SECRET.encode("utf-8")):
             raise HTTPException(status_code=403, detail="Forbidden: invalid secret key")
     return True
 

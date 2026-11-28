@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [v4.0.0] - 2026-11-28 - Safety Guardian, Secure Dashboard & Execution Integrity
+
+### 🚨 Critical fixes
+- **Rollover busy-loop**: during 21:00–22:00 UTC the main loop `continue`d without sleeping, hammering MT5 for an hour and skipping trailing stops / exits / deal sync. Position management now runs every cycle and every cycle sleeps.
+- **Regime "do not trade" ignored**: `RegimeAnalysis.should_trade` (news pause, high-volatility chop) was never checked, so pauses did nothing in moderate/aggressive mode. Now enforced.
+- **Trailing stop choked swing trades**: the ATR trail (H1) moved a fresh swing stop far inside its initial risk on the first cycle. Trailing now starts after breakeven and uses each strategy's own timeframe ATR.
+- **Repeated partial closes after restart**: in-memory bookkeeping made the bot partially close the same position again after every restart. Bookkeeping is persisted and stops already at/beyond entry are recognised.
+- **AI timeframe mismatch**: the model is trained on M15 but was fed H1 candles. Predictions now use the training timeframe (stored in model metadata).
+- **Retraining killed the live MT5 session**: the scheduled retrain created a second connector and called `mt5.shutdown()` on the process-global session from a worker thread. It now reuses the bot's connector.
+- **Dashboard had no authentication**: anyone (or any website, via CSRF) could close positions, place orders or switch modes. Login + CSRF protection added; the Mini App is verified via Telegram `initData`.
+- **Telegram photo handler had no authorization** (anyone could burn the Gemini quota) and **fabricated a fake "BUY" chart analysis** when Gemini failed. Both fixed; webapp/voice handlers also authorized.
+- **Tests wrote to the live database and rewrote the live config** while the bot was running. The suite is now fully isolated.
+- **Learner never rewarded the AI**: weight adaptation looked for `BULL/BEAR` while the classifier emits `BUY/SELL`, so the regime weight drifted upward forever.
+- **Fake $0 closes**: externally closed trades without immediate deal history were recorded at entry price with $0 P&L, corrupting stats/learning. Sync now retries until the deal appears.
+- **Strategy confluence override wiped on first read** (`BaseStrategy._last_active_mode` started as `None`).
+- `/api/price` always failed (`get_symbol_ticker` did not exist); duplicate `close_position` route handlers; duplicate `_retrain_model_task`.
+
+### 🛡️ New
+- `core/guardian.py` — persisted Trading Guardian (kill switch, equity daily-loss lock, peak drawdown, loss-streak breaker, deadline-based timed pauses, weekend/stale-feed detection, rollover window, Friday cut-off).
+- `core/state_store.py` — atomic, corruption-tolerant JSON state.
+- Live-price re-anchoring of SL/TP with an entry-drift guard; broker-exact sizing via `order_calc_profit`; minimum-lot over-risk refusal; floor-to-step rounding.
+- Closed-candle signal evaluation and one-attempt-per-bar de-duplication (also stops rejection spam in the DB/logs).
+- Position ownership via magic number (`execution.manage_external_positions`).
+- R-multiple based smart exits (configurable in `smart_exit`), AI invalidation limited to short-horizon strategies.
+- Model promotion gate (balanced accuracy vs deployed model), purged validation, atomic model writes, label leakage fix.
+- News fetch exponential backoff (logs had ~90,000 repeated API errors) and no overlapping fetches.
+- Telegram `/health`, `/killswitch on|off`, guardian button; dashboard `/api/health`, `/api/killswitch`, login page.
+- Heartbeat file + `python main.py --healthcheck`.
+- 63 new tests (guardian, trailing, execution, dashboard security, orchestrator, integration cycle, ML pipeline).
+
+---
+
 ## [v3.2.0] - 2026-10-29 - Execution Livelock Resolution & Pipeline Integrity Engine
 
 ### 🚨 Critical Execution & Strategy Attribution Upgrades

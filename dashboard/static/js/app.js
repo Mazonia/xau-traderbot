@@ -8,6 +8,27 @@
  * - Neural Market Regime & Macro AI Sentiment gauges
  */
 
+// ── Authenticated fetch ──────────────────────────────────────────────────
+// Every API call carries the CSRF header the server requires, sends the
+// session cookie, and bounces to the login page when the session expires.
+(function installSecureFetch() {
+    const nativeFetch = window.fetch.bind(window);
+    window.fetch = async function (url, options = {}) {
+        const opts = Object.assign({ credentials: 'same-origin' }, options);
+        opts.headers = Object.assign({ 'X-Requested-With': 'XMLHttpRequest' }, options.headers || {});
+        const res = await nativeFetch(url, opts);
+        if (res.status === 401 && !String(url).includes('/api/login')) {
+            window.location.href = '/login';
+        }
+        return res;
+    };
+})();
+
+async function logout() {
+    try { await fetch('/api/logout', { method: 'POST' }); } catch (e) { /* ignore */ }
+    window.location.href = '/login';
+}
+
 // ── Global State ─────────────────────────────────────────────────────────
 let ws = null;
 let chart = null;

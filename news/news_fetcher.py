@@ -49,8 +49,30 @@ class NewsFetcher:
         self._seen_headlines = self._seen_hashes  # Alias for backward compatibility
         self._last_fetch: Optional[datetime] = None
         self._alpha_vantage_cooldown_until: Optional[datetime] = None
+        # Per-source exponential backoff: {source: {"failures": int, "until": datetime}}
+        self._backoff: dict[str, dict] = {}
 
         self._load_seen_from_db()
+
+    # ── Failure backoff ──────────────────────────────────────────────────
+
+    def _in_backoff(self, source: str) -> bool:
+        state = self._backoff.get(source)
+        return bool(state and state["until"] > datetime.now(timezone.utc))
+
+    def _register_failure(self, source: str, err: Exception, api_key: str = ""):
+        state = self._backoff.setdefault(source, {"failures": 0, "until": datetime.now(timezone.utc)})
+        state["failures"] += 1
+        minutes = min(60, 2 ** min(state["failures"], 6))
+        state["until"] = datetime.now(timezone.utc) + timedelta(minutes=minutes)
+        detail = str(err) or type(err).__name__
+        msg = _sanitize_log(f"{source} unavailable ({type(err).__name__}: {detail}) — retrying in {minutes} min", api_key)
+        # First failure is a warning; repeated failures are only debug noise
+        (logger.warning if state["failures"] <= 1 else logger.debug)(msg)
+
+    def _register_success(self, source: str):
+        if self._backoff.pop(source, None):
+            logger.info(f"{source} news feed recovered")
 
     def _load_seen_from_db(self):
         """Preload recent news hashes from database so restarts never re-process news."""
@@ -92,7 +114,9 @@ class NewsFetcher:
             List of news article dicts.
         """
         if not self.finnhub_key:
-            logger.warning("Finnhub API key not configured")
+            logger.debug("Finnhub API key not configured")
+            return []
+        if self._in_backoff("Finnhub"):
             return []
 
         url = "https://finnhub.io/api/v1/news"
@@ -134,14 +158,12 @@ class NewsFetcher:
                     "source_name": article.get("source", ""),
                 })
 
+            self._register_success("Finnhub")
             logger.info(f"Finnhub: {len(relevant)} relevant articles from {len(articles)} total")
             return relevant
 
-        except httpx.HTTPError as e:
-            logger.error(_sanitize_log(f"Finnhub API error: {e}"))
-            return []
         except Exception as e:
-            logger.error(_sanitize_log(f"Finnhub fetch error: {e}"))
+            self._register_failure("Finnhub", e, self.finnhub_key)
             return []
 
     async def fetch_alpha_vantage_news(
@@ -160,7 +182,9 @@ class NewsFetcher:
             List of news articles with pre-computed sentiment.
         """
         if not self.alpha_vantage_key:
-            logger.warning("Alpha Vantage API key not configured")
+            logger.debug("Alpha Vantage API key not configured")
+            return []
+        if self._in_backoff("Alpha Vantage"):
             return []
 
         if self._alpha_vantage_cooldown_until and datetime.now(timezone.utc) < self._alpha_vantage_cooldown_until:
@@ -234,14 +258,12 @@ class NewsFetcher:
                     "source_name": article.get("source", ""),
                 })
 
+            self._register_success("Alpha Vantage")
             logger.info(f"Alpha Vantage: {len(relevant)} relevant articles from {len(feed)} total")
             return relevant
 
-        except httpx.HTTPError as e:
-            logger.error(_sanitize_log(f"Alpha Vantage API error: {e}"))
-            return []
         except Exception as e:
-            logger.error(_sanitize_log(f"Alpha Vantage fetch error: {e}"))
+            self._register_failure("Alpha Vantage", e, self.alpha_vantage_key)
             return []
 
     async def fetch_all_news(self) -> list[dict]:

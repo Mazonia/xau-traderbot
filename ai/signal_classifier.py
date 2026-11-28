@@ -6,6 +6,8 @@ with proper regularization, Purged Group K-Fold cross-validation,
 and enhanced hyperparameters for robust XAUUSD signal generation.
 """
 
+import json
+
 import numpy as np
 import pandas as pd
 from loguru import logger
@@ -27,8 +29,17 @@ class SignalClassifier:
     def __init__(self):
         settings = get_settings()
         self.model_path = MODELS_DIR / "xgboost_classifier.joblib"
+        self.metadata_path = MODELS_DIR / "xgb_metadata.json"
         self._model = None
         self._feature_columns: list[str] = []
+        self._configured_timeframe = str(settings.ai_params.get("timeframe", "M15")).upper()
+        self.metadata: dict = {}
+
+    @property
+    def timeframe(self) -> str:
+        """Timeframe the deployed model was trained on (predictions must use the same)."""
+        tf = str(self.metadata.get("timeframe") or self._configured_timeframe or "M15").upper()
+        return tf
 
     def train(self, df: pd.DataFrame) -> dict:
         """Train the XGBoost classifier with proper regularization and cross-validation."""
@@ -50,6 +61,8 @@ class SignalClassifier:
             feature_df.loc[returns > 0.002, "target"] = 0  # BUY
             feature_df.loc[returns < -0.002, "target"] = 2  # SELL
 
+            # Bars without a known future must not be labelled HOLD
+            feature_df = feature_df[returns.notna()]
             feature_df = feature_df.dropna()
 
             # Remove non-feature columns and ensure only numeric technical features
@@ -151,7 +164,14 @@ class SignalClassifier:
 
             self._model = joblib.load(str(self.model_path))
             self._feature_columns = joblib.load(str(MODELS_DIR / "xgb_feature_columns.joblib"))
-            logger.info("XGBoost model loaded")
+            self.metadata = {}
+            if self.metadata_path.exists():
+                try:
+                    with open(self.metadata_path, "r", encoding="utf-8") as f:
+                        self.metadata = json.load(f) or {}
+                except Exception as e:
+                    logger.debug(f"Could not read model metadata: {e}")
+            logger.info(f"XGBoost model loaded (timeframe {self.timeframe})")
             return True
 
         except Exception as e:

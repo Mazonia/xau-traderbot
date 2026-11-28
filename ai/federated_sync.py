@@ -42,6 +42,9 @@ class FederatedSync:
         self.enabled = bool(self.config.enabled)
         self.sync_url = str(self.config.sync_url or "").strip().rstrip("/")
         self.api_key = str(self.config.api_key or "").strip()
+        if self.sync_url and self.api_key and self.sync_url.startswith("http://") \
+                and not any(h in self.sync_url for h in ("://localhost", "://127.0.0.1")):
+            logger.warning("FEDERATED_SYNC_URL uses plain http — the API key is sent unencrypted. Use https://")
 
     def _init_client_id(self) -> str:
         """Generate a deterministic, anonymous identifier for this bot installation."""

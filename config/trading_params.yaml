@@ -177,6 +177,10 @@ ai:
   retrain_interval_days: 7
   min_training_samples: 5000
   prediction_confidence_threshold: 0.6
+  timeframe: M15
+  label_horizon_bars: 5
+  label_threshold_pct: 0.0018
+  min_promotion_accuracy_margin: 0.0
 news:
   check_interval_minutes: 5
   sentiment_decay_hours: 6
@@ -227,7 +231,35 @@ trailing_stop:
   breakeven_trigger_rr: 1.2
   partial_close_pct: 50
   atr_trail_multiplier: 2.0
+  trail_only_after_breakeven: true
+  min_step_atr_fraction: 0.1
 telegram:
   max_alerts_per_minute: 2
   daily_summary_time: '21:00'
   include_chart_screenshot: true
+execution:
+  magic_number: 123456
+  use_closed_bars: true
+  max_entry_drift_sl_fraction: 0.35
+  max_min_lot_risk_multiple: 2.0
+  manage_external_positions: false
+  loop_interval_seconds: 30
+guardian:
+  kill_switch_file: KILL_SWITCH
+  max_tick_age_seconds: 300
+  rollover_start_utc: '21:00'
+  rollover_end_utc: '22:00'
+  friday_entry_cutoff_utc: '20:00'
+  drawdown_reduce_pct: 5.0
+  drawdown_suspend_pct: 10.0
+  max_consecutive_losses: 3
+  consecutive_loss_pause_minutes: 90
+smart_exit:
+  enabled: true
+  ai_invalidation_confidence: 0.75
+  ai_invalidation_strategies:
+  - scalping
+  - day_trading
+  pre_event_lock_min_r: 0.3
+  pre_event_cut_loss_r: 0.5
+  structural_break_atr: 1.2

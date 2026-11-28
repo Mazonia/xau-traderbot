@@ -13,13 +13,18 @@ Enforces:
 """
 
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from loguru import logger
 
 from config.settings import get_settings
+from core.guardian import TradingGuardian
 from core.mt5_connector import MT5Connector
 from database import crud
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 class RiskManager:
@@ -30,9 +35,17 @@ class RiskManager:
     Every trade must pass through the risk manager before being placed.
     """
 
-    def __init__(self, mt5: MT5Connector, trade_learner: Optional[Any] = None):
+    def __init__(
+        self,
+        mt5: MT5Connector,
+        trade_learner: Optional[Any] = None,
+        guardian: Optional[TradingGuardian] = None,
+    ):
         self.mt5 = mt5
         self.trade_learner = trade_learner
+        # Account-level safety state. The live bot injects a persisted guardian;
+        # standalone/test usage gets an in-memory one.
+        self.guardian = guardian or TradingGuardian(params=get_settings().guardian_params)
         self._last_active_mode: Optional[str] = get_settings().active_mode
         self._max_risk_pct_override: Optional[float] = None
         self._default_lot_override: Optional[float] = None
@@ -45,9 +58,17 @@ class RiskManager:
         self.min_cooldown_seconds: int = 120  # 2 minutes global cooldown between trades
         self.strategy_cooldown_seconds: int = 300  # 5 minutes per-strategy cooldown
 
-        # ── Account Drawdown Scaling ─────────────────────────────────────
-        self._peak_balance: float = 0.0
         self._drawdown_suspend = False
+
+    # Peak balance is persisted by the guardian so drawdown protection
+    # survives restarts (it used to silently reset to 0 on every launch).
+    @property
+    def _peak_balance(self) -> float:
+        return float(self.guardian.state.get("peak_equity", 0.0) or 0.0)
+
+    @_peak_balance.setter
+    def _peak_balance(self, value: float):
+        self.guardian.state.set("peak_equity", float(value))
 
     def _check_mode_sync(self):
         """Ensure overrides are reset if the trading mode changes."""
@@ -244,28 +265,21 @@ class RiskManager:
         if not account.get("trade_allowed", True):
             return False, "Trading not allowed on this account"
 
-        # ── 7. Account Drawdown Scaling ────────────────────────────────
-        equity = float(account.get("equity", balance))
-        if balance > self._peak_balance:
-            self._peak_balance = balance
-        
-        if self._peak_balance > 0:
-            drawdown_pct = ((self._peak_balance - equity) / self._peak_balance) * 100
-            if drawdown_pct >= 10.0:
-                self._drawdown_suspend = True
-                logger.critical(
-                    f"⛔ DRAWDOWN SUSPEND: Equity ${equity:.2f} is {drawdown_pct:.1f}% below "
-                    f"peak ${self._peak_balance:.2f} — ALL new entries suspended"
-                )
-                return False, f"Account drawdown {drawdown_pct:.1f}% exceeds 10% threshold — trading suspended"
-            elif drawdown_pct >= 5.0:
-                logger.warning(
-                    f"⚠️ DRAWDOWN WARNING: Equity ${equity:.2f} is {drawdown_pct:.1f}% below "
-                    f"peak ${self._peak_balance:.2f} — position sizes will be halved"
-                )
-                # Don't block, but the drawdown_modifier will reduce size in calculate_lot_size
-            else:
-                self._drawdown_suspend = False
+        # ── 7. Account-level guardian (kill switch, pauses, equity loss, drawdown) ──
+        block = self.guardian.entry_block_reason(
+            account=account,
+            tick=tick,
+            max_daily_loss_pct=self.max_daily_loss_pct,
+            check_market=False,  # market hours / rollover are enforced by the bot loop
+        )
+        if block:
+            self._drawdown_suspend = "drawdown" in block.lower()
+            if self._drawdown_suspend:
+                logger.critical(f"⛔ DRAWDOWN SUSPEND: {block}")
+            return False, block
+        dd_pct = self.guardian.drawdown_pct(account)
+        if dd_pct >= float(self.guardian.params.get("drawdown_reduce_pct", 5.0)):
+            logger.warning(f"⚠️ DRAWDOWN WARNING: {dd_pct:.1f}% below peak — position sizes will be halved")
 
         # ── 8. Strategy Suspension Check (Win-Rate Gating & Loss-Streak Cooldowns) ──
         if strategy and self.trade_learner is not None:
@@ -275,11 +289,6 @@ class RiskManager:
             except Exception:
                 pass
 
-        # ── 9. Market Rollover Shield (21:00-22:00 UTC) ───────────────────
-        now_hour = datetime.now(timezone.utc).hour
-        if now_hour == 21:
-            return False, "Market rollover hour (21:00-22:00 UTC) — entries paused due to spread blowout risk"
-
         return True, "All risk checks passed"
 
     def calculate_lot_size(
@@ -288,40 +297,37 @@ class RiskManager:
         stop_loss: float,
         symbol: str | None = None,
         risk_modifier: float = 1.0,
+        direction: str | None = None,
     ) -> float:
         """
-        Calculate optimal lot size based on risk parameters.
+        Calculate lot size so that hitting the stop loses at most
+        ``balance * risk% * modifiers``.
 
-        Uses the formula:
-        lot_size = (account_balance * risk_pct) / (SL_distance * pip_value * contract_size)
-
-        Args:
-            entry_price: Expected entry price
-            stop_loss: Stop loss price
-            symbol: Trading symbol
-            risk_modifier: Multiplier from regime detector (0.7 - 1.2)
-
-        Returns:
-            Calculated lot size (rounded to symbol's volume step)
+        * Uses the broker's own profit calculator (``order_calc_profit``) when
+          available, so contract size / tick value / account currency are exact.
+        * Floors to the broker volume step (never rounds UP past the risk budget).
+        * Returns 0.0 (trade rejected) when even the minimum lot would risk more
+          than ``execution.max_min_lot_risk_multiple`` x the budget — this stops
+          small accounts from silently over-leveraging.
         """
         account = self.mt5.get_account_info()
         if not account:
             logger.warning("Cannot get account info — using default lot size")
             return self.default_lot
 
-        balance = account["balance"]
+        balance = float(account["balance"])
+        risk_modifier = max(0.0, min(float(risk_modifier or 1.0), 1.5))
 
         # Risk amount in account currency
         risk_amount = balance * (self.max_risk_pct / 100) * risk_modifier
 
-        # ── Account Drawdown Scaling ────────────────────────────────
-        equity = float(account.get("equity", balance))
-        drawdown_modifier = 1.0
-        if self._peak_balance > 0:
-            dd_pct = ((self._peak_balance - equity) / self._peak_balance) * 100
-            if dd_pct >= 5.0:
-                drawdown_modifier = 0.5  # Halve position sizes at 5%+ drawdown
-                logger.info(f"Drawdown scaling active: {dd_pct:.1f}% drawdown → 50% position size reduction")
+        # ── Account Drawdown Scaling (persisted peak) ────────────────
+        drawdown_modifier = self.guardian.drawdown_size_modifier(account)
+        if drawdown_modifier < 1.0:
+            logger.info(
+                f"Drawdown scaling active: {self.guardian.drawdown_pct(account):.1f}% drawdown "
+                f"→ {int((1 - drawdown_modifier) * 100)}% position size reduction"
+            )
         risk_amount *= drawdown_modifier
 
         # SL distance in price
@@ -337,36 +343,52 @@ class RiskManager:
 
         contract_size = symbol_info.get("trade_contract_size", 100)
         point = symbol_info.get("point", 0.01)
-        volume_step = symbol_info.get("volume_step", 0.01)
-        volume_min = symbol_info.get("volume_min", 0.01)
+        volume_step = symbol_info.get("volume_step", 0.01) or 0.01
+        volume_min = symbol_info.get("volume_min", 0.01) or 0.01
         volume_max = symbol_info.get("volume_max", 100)
 
-        # Calculate lot size
-        # For XAUUSD: 1 lot = 100 oz, pip value ≈ $1 per pip per lot
-        pip_value_per_lot = contract_size * point
-        if pip_value_per_lot == 0:
-            return self.default_lot
+        # Money lost per 1.0 lot at the stop — broker-exact if possible
+        loss_per_lot = None
+        if direction:
+            exact = self.mt5.calc_loss_for_volume(direction, 1.0, entry_price, stop_loss, symbol)
+            if _is_number(exact) and exact > 0:
+                loss_per_lot = float(exact)
+        if loss_per_lot is None:
+            pip_value_per_lot = contract_size * point
+            if pip_value_per_lot == 0:
+                return self.default_lot
+            loss_per_lot = (sl_distance / point) * pip_value_per_lot
 
-        sl_pips = sl_distance / point
-        lot_size = risk_amount / (sl_pips * pip_value_per_lot)
+        raw_lot = risk_amount / loss_per_lot
+
+        # Minimum-lot over-risk guard
+        max_multiple = float(get_settings().execution_params.get("max_min_lot_risk_multiple", 2.0) or 0)
+        if raw_lot < volume_min and max_multiple > 0 and risk_amount > 0:
+            min_lot_risk = loss_per_lot * volume_min
+            if min_lot_risk > risk_amount * max_multiple:
+                logger.warning(
+                    f"Position sizing: minimum lot {volume_min} would risk ${min_lot_risk:.2f}, "
+                    f"{min_lot_risk / risk_amount:.1f}x the ${risk_amount:.2f} budget — trade skipped"
+                )
+                return 0.0
 
         # Apply constraints
         effective_max_lot = self.max_lot
         if drawdown_modifier < 1.0:
             effective_max_lot = max(volume_min, round(self.max_lot * drawdown_modifier, 2))
 
-        lot_size = max(volume_min, lot_size)
+        lot_size = max(volume_min, raw_lot)
         lot_size = min(volume_max, lot_size)
         lot_size = min(effective_max_lot, lot_size)
 
-        # Round to volume step
-        lot_size = round(lot_size / volume_step) * volume_step
-        lot_size = round(lot_size, 2)  # Ensure 2 decimal places
+        # Floor to volume step (rounding up could exceed the risk budget)
+        steps = int((lot_size + 1e-9) / volume_step)
+        lot_size = round(max(volume_min, steps * volume_step), 2)
 
         logger.info(
             f"Position sizing: balance=${balance:.2f} risk={self.max_risk_pct}% "
             f"SL_dist={sl_distance:.2f} → {lot_size} lots "
-            f"(risk=${risk_amount:.2f}, modifier={risk_modifier:.1f})"
+            f"(budget=${risk_amount:.2f}, at-risk=${loss_per_lot * lot_size:.2f}, modifier={risk_modifier:.2f})"
         )
 
         return lot_size

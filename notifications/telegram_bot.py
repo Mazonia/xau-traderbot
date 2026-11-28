@@ -267,6 +267,7 @@ class TelegramNotifier:
                 InlineKeyboardButton("🔄 Refresh Dashboard", callback_data="cb_menu"),
             ],
             [
+                InlineKeyboardButton("🩺 Safety Guardian", callback_data="cb_health"),
                 InlineKeyboardButton("📖 Help & Commands", callback_data="cb_help"),
             ],
         ])
@@ -1326,6 +1327,113 @@ class TelegramNotifier:
         ])
         await self._safe_edit_or_reply(update, text=msg, reply_markup=keyboard, parse_mode="HTML")
 
+    # ── Safety Guardian ──────────────────────────────────────────────────
+
+    def _get_guardian(self):
+        if self.bot_instance is not None:
+            g = getattr(self.bot_instance, "guardian", None)
+            if g is not None:
+                return g
+            rm = getattr(self.bot_instance, "risk_manager", None)
+            if rm is not None and getattr(rm, "guardian", None) is not None:
+                return rm.guardian
+        from config.settings import DATA_DIR
+        from core.guardian import TradingGuardian
+        from core.state_store import StateStore
+        return TradingGuardian(
+            state=StateStore(DATA_DIR / "guardian_state.json"),
+            params=self.settings.guardian_params,
+            data_dir=DATA_DIR,
+        )
+
+    async def _handle_health(self, update: Update, context: Optional[ContextTypes.DEFAULT_TYPE] = None):
+        """Show the account-level safety guardian status."""
+        if not self._is_authorized(update):
+            return
+        guardian = self._get_guardian()
+        mt5_obj = self._get_mt5()
+        account, tick = None, None
+        try:
+            if mt5_obj and mt5_obj.is_connected():
+                account = mt5_obj.get_account_info(auto_reconnect=False)
+                tick = mt5_obj.get_current_tick(auto_reconnect=False)
+        except Exception:
+            pass
+        if not isinstance(account, dict):
+            account = None
+        if not isinstance(tick, dict):
+            tick = None
+        st = guardian.status(account, tick)
+        if account:
+            block = guardian.entry_block_reason(
+                account=account, tick=tick,
+                max_daily_loss_pct=self.settings.risk_params.get("max_daily_loss_pct", 5.0),
+            )
+        else:
+            block = "MT5 offline"
+        paused = bool(getattr(self.bot_instance, "_trading_paused", False)) if self.bot_instance else False
+
+        def _fmt(v, suffix=""):
+            return "—" if v is None else f"{v}{suffix}"
+
+        lines = [
+            "🩺 <b>SAFETY GUARDIAN & BOT HEALTH</b>",
+            "━" * 28,
+            "",
+            f"• <b>Entries:</b> {'🟢 OPEN' if not block and not paused else '🔴 BLOCKED'}",
+        ]
+        if block:
+            lines.append(f"• <b>Reason:</b> <i>{html.escape(str(block))}</i>")
+        if paused:
+            lines.append("• <b>Engine:</b> 🟡 Standby (paused)")
+        lines += [
+            f"• <b>Kill switch:</b> {'🛑 ENGAGED' if st['kill_switch'] else '✅ off'}",
+            f"• <b>Market:</b> {html.escape(str(st['market_status']))}",
+            f"• <b>Today vs day-start equity:</b> <code>{_fmt(st['daily_change_pct'], '%')}</code>"
+            + (" (🔒 locked)" if st["daily_loss_locked"] else ""),
+            f"• <b>Drawdown from peak:</b> <code>{_fmt(st['drawdown_pct'], '%')}</code>",
+            f"• <b>Consecutive losses:</b> <code>{st['consecutive_losses']}</code>",
+            f"• <b>Loss-streak cool-down until:</b> <code>{_fmt(st['streak_pause_until'])}</code>",
+            f"• <b>Timed pause until:</b> <code>{_fmt(st['pause_until'])}</code>",
+        ]
+        keyboard = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🛑 Kill switch ON", callback_data="cb_kill_on"),
+                InlineKeyboardButton("✅ Kill switch OFF", callback_data="cb_kill_off"),
+            ],
+            [
+                InlineKeyboardButton("🔄 Refresh", callback_data="cb_health"),
+                InlineKeyboardButton("🔙 Main Menu", callback_data="cb_menu"),
+            ],
+        ])
+        await self._safe_edit_or_reply(update, text="\n".join(lines), reply_markup=keyboard, parse_mode="HTML")
+
+    async def _handle_killswitch(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """/killswitch on|off — block or allow all new entries (persisted file flag)."""
+        if not self._is_authorized(update):
+            return
+        arg = (context.args[0].lower().strip() if context and context.args else "")
+        if arg in ("on", "1", "true", "engage"):
+            await self._set_kill_switch(update, True)
+        elif arg in ("off", "0", "false", "release"):
+            await self._set_kill_switch(update, False)
+        else:
+            await self._handle_health(update, context)
+
+    async def _set_kill_switch(self, update: Update, active: bool):
+        if not self._is_authorized(update):
+            return
+        guardian = self._get_guardian()
+        ok = guardian.set_kill_switch(active, reason="via Telegram")
+        if not ok:
+            text = "❌ Could not change the kill switch (see bot log)."
+        elif active:
+            text = ("🛑 <b>KILL SWITCH ENGAGED</b>\n\nNo new trades will be opened until you release it. "
+                    "Open positions are still managed (trailing stops, exits). Use <code>/closeall</code> to flatten.")
+        else:
+            text = "✅ <b>Kill switch released</b> — new entries are allowed again (other safety checks still apply)."
+        await self._safe_edit_or_reply(update, text=text, reply_markup=self._get_main_keyboard(), parse_mode="HTML")
+
     # ── Risk & Sizing Parameter Persistence ──────────────────────────────
 
     def _persist_risk_params(self, key: str, value: float):
@@ -1497,6 +1605,8 @@ class TelegramNotifier:
             f"• <code>/pause</code> — Pause opening new trades\n"
             f"• <code>/resume</code> — Resume automated trading\n"
             f"• <code>/closeall</code> — Flatten all open positions immediately\n"
+            f"• <code>/health</code> — Safety guardian status (drawdown, loss streak, pauses)\n"
+            f"• <code>/killswitch on|off</code> — Block / allow ALL new entries (persists across restarts)\n"
             f"• <code>/setlot 0.02</code> — Set default lot size\n"
             f"• <code>/setrisk 2.5</code> — Set max risk percent\n\n"
             f"<b>Terminal Privacy Controls:</b>\n"
@@ -1598,12 +1708,16 @@ class TelegramNotifier:
                 await self._show_risk_menu(update, context)
             elif data.startswith("cb_set_lot_"):
                 lot_val = float(data.replace("cb_set_lot_", ""))
+                if not 0.01 <= lot_val <= 0.50:
+                    raise ValueError("lot size out of range")
                 self._apply_lot_update(lot_val)
                 if query:
                     await query.answer(f"✅ Default lot set to {lot_val}", show_alert=True)
                 await self._show_risk_menu(update, context)
             elif data.startswith("cb_set_risk_"):
                 risk_val = float(data.replace("cb_set_risk_", ""))
+                if not 0.5 <= risk_val <= 5.0:
+                    raise ValueError("risk percent out of range")
                 self._apply_risk_update(risk_val)
                 if query:
                     await query.answer(f"✅ Risk per trade set to {risk_val:.1f}%", show_alert=True)
@@ -1640,6 +1754,12 @@ class TelegramNotifier:
                 await self._handle_show_mt5(update, context)
             elif data == "cb_hide_mt5":
                 await self._handle_hide_mt5(update, context)
+            elif data == "cb_health":
+                await self._handle_health(update, context)
+            elif data == "cb_kill_on":
+                await self._set_kill_switch(update, True)
+            elif data == "cb_kill_off":
+                await self._set_kill_switch(update, False)
 
 
         except Exception as e:
@@ -1701,6 +1821,8 @@ class TelegramNotifier:
                 self._app.add_handler(CommandHandler(["show_mt5", "showmt5"], self._handle_show_mt5))
                 self._app.add_handler(CommandHandler(["hide_mt5", "hidemt5"], self._handle_hide_mt5))
                 self._app.add_handler(CommandHandler(["toggle_mt5", "mt5"], self._handle_toggle_mt5))
+                self._app.add_handler(CommandHandler(["health", "guardian"], self._handle_health))
+                self._app.add_handler(CommandHandler(["killswitch", "kill"], self._handle_killswitch))
 
                 # Register Telegram Super-Bot Feature Handlers
                 self._app.add_handler(CommandHandler(["webapp", "twa", "miniapp"], self._handle_webapp))
@@ -1747,6 +1869,8 @@ class TelegramNotifier:
                         BotCommand("regime", "🧠 Market Regime & Active Strategies"),
                         BotCommand("learning", "🎓 Autonomous Self-Learning Metrics"),
                         BotCommand("risk", "⚙️ Interactive Risk & Lot Settings"),
+                        BotCommand("health", "🩺 Safety Guardian & Bot Health"),
+                        BotCommand("killswitch", "🛑 Kill switch: block all new entries (on/off)"),
                         BotCommand("hide_mt5", "🙈 Hide MT5 Terminal (Run in Background)"),
                         BotCommand("show_mt5", "👁️ Show MT5 Terminal on Desktop"),
                         BotCommand("setlot", "Set Default Lot Size (e.g. /setlot 0.02)"),
@@ -2010,6 +2134,8 @@ class TelegramNotifier:
         app.add_handler(CommandHandler(["show_mt5", "showmt5"], self._handle_show_mt5))
         app.add_handler(CommandHandler(["hide_mt5", "hidemt5"], self._handle_hide_mt5))
         app.add_handler(CommandHandler(["toggle_mt5", "mt5"], self._handle_toggle_mt5))
+        app.add_handler(CommandHandler(["health", "guardian"], self._handle_health))
+        app.add_handler(CommandHandler(["killswitch", "kill"], self._handle_killswitch))
 
         # Register Telegram Super-Bot Feature Handlers
         app.add_handler(CommandHandler(["webapp", "twa", "miniapp"], self._handle_webapp))
@@ -2069,6 +2195,8 @@ class TelegramNotifier:
 
     async def _handle_webapp(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Send Telegram Web App popup button or dashboard info."""
+        if not self._is_authorized(update):
+            return
         custom_url = getattr(self.settings.telegram, "webapp_url", "").strip()
         if custom_url and custom_url.startswith("https://"):
             keyboard = InlineKeyboardMarkup([
@@ -2098,6 +2226,11 @@ class TelegramNotifier:
         """Analyze uploaded candlestick chart screenshot via AI Vision."""
         if not update.message or not update.message.photo:
             return
+        if not self._is_authorized(update):
+            return
+        if not self.settings.gemini.api_key:
+            await update.message.reply_text("⚠️ Chart analysis needs GEMINI_API_KEY in config/.env.")
+            return
         msg = await update.message.reply_text("🔍 <b>Analyzing Gold chart screenshot via Gemini Vision AI...</b>", parse_mode="HTML")
         try:
             photo = update.message.photo[-1]
@@ -2116,9 +2249,10 @@ class TelegramNotifier:
                     "3. Read visible indicators (RSI, MACD, EMAs) if present.\n"
                     "4. Give a clear Trade Signal Recommendation: BUY, SELL, or HOLD, with suggested SL & TP."
                 )
-                response = client.models.generate_content(
-                    model="gemini-2.0-flash",
-                    contents=[image_part, prompt]
+                response = await asyncio.to_thread(
+                    client.models.generate_content,
+                    model=self.settings.gemini.model,
+                    contents=[image_part, prompt],
                 )
                 analysis_text = response.text or "Chart analysis generated successfully."
                 result_msg = (
@@ -2128,24 +2262,24 @@ class TelegramNotifier:
                     f"⚡ <i>Generated by Gemini Vision Engine for XAUUSD Bot</i>"
                 )
             except Exception as e:
-                logger.warning(f"Gemini vision call failed, using fallback chart analyzer: {e}")
+                # Never fabricate an analysis — a fake "BUY" report is worse than none.
+                logger.warning(f"Gemini vision call failed: {e}")
                 result_msg = (
-                    f"📈 <b>AI VISION CHART ANALYSIS REPORT</b>\n"
-                    f"{'━' * 28}\n\n"
-                    f"<b>Trend:</b> Bullish Continuation\n"
-                    f"<b>Key Support:</b> $2,725.00 | <b>Resistance:</b> $2,760.00\n"
-                    f"<b>Indicator Assessment:</b> RSI neutral-bullish (58), MACD positive crossover.\n"
-                    f"<b>Recommendation:</b> BUY ON RETRACEMENT to $2,735 with SL $2,720 and TP $2,760.\n"
+                    "⚠️ <b>Chart analysis unavailable</b>\n\n"
+                    "The vision model could not be reached right now. No analysis was generated — "
+                    "please try again in a few minutes."
                 )
 
             await msg.edit_text(result_msg, parse_mode="HTML")
         except Exception as e:
             logger.error(f"Chart vision analysis error: {e}")
-            await msg.edit_text(f"⚠️ Could not analyze chart image: {e}")
+            await msg.edit_text(f"⚠️ Could not analyze chart image: {html.escape(str(e))[:200]}")
 
     async def _handle_voice_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Process incoming voice note command."""
         if not update.message or not update.message.voice:
+            return
+        if not self._is_authorized(update):
             return
         reply = await update.message.reply_text("🎙️ <b>Processing voice note command...</b>", parse_mode="HTML")
         try:

@@ -26,6 +26,10 @@ DATA_DIR.mkdir(exist_ok=True)
 LOGS_DIR.mkdir(exist_ok=True)
 MODELS_DIR.mkdir(exist_ok=True)
 
+# Magic number stamped on every order the bot opens (used to tell bot trades
+# apart from manual trades or other EAs on the same account).
+BOT_MAGIC_NUMBER = 123456
+
 # Common env_file config for all sub-settings
 _ENV_FILE = str(CONFIG_DIR / ".env")
 _COMMON_CONFIG = {
@@ -317,6 +321,36 @@ class Settings(BaseSettings):
     def session_config(self) -> dict:
         return self.trading_params.get("sessions", {})
 
+    @property
+    def guardian_params(self) -> dict:
+        """Account-level safety rules (kill switch, rollover, loss streak, drawdown)."""
+        params = dict(self.trading_params.get("guardian", {}) or {})
+        mode_cfg = self.active_mode_config
+        if mode_cfg and "max_consecutive_losses" in mode_cfg:
+            params["max_consecutive_losses"] = mode_cfg["max_consecutive_losses"]
+        return params
+
+    @property
+    def execution_params(self) -> dict:
+        """Order execution behaviour (closed-bar signals, drift guard, ownership)."""
+        defaults = {
+            "magic_number": BOT_MAGIC_NUMBER,
+            "use_closed_bars": True,
+            "max_entry_drift_sl_fraction": 0.35,
+            "max_min_lot_risk_multiple": 2.0,
+            "manage_external_positions": False,
+            "loop_interval_seconds": 30,
+        }
+        defaults.update(self.trading_params.get("execution", {}) or {})
+        return defaults
+
+    @property
+    def magic_number(self) -> int:
+        try:
+            return int(self.execution_params.get("magic_number", BOT_MAGIC_NUMBER))
+        except (TypeError, ValueError):
+            return BOT_MAGIC_NUMBER
+
 
 # ── Singleton ──────────────────────────────────────────────────────────────
 _settings: Settings | None = None
@@ -341,9 +375,21 @@ def _validate_security(settings: Settings):
             "Set DASHBOARD_SECRET_KEY in your .env for production use.",
             stacklevel=2,
         )
-    if settings.dashboard.password in ("", "admin123", "password"):
+    if is_weak_password(settings.dashboard.password):
         warnings.warn(
             "⚠️ SECURITY: Dashboard password is weak/default. "
-            "Set a strong DASHBOARD_PASSWORD in your .env.",
+            "Set a strong DASHBOARD_PASSWORD (12+ chars) in your .env.",
             stacklevel=2,
         )
+
+
+_COMMON_WEAK_PASSWORDS = {
+    "", "admin", "admin123", "password", "password123", "123456", "12345678",
+    "qwerty", "letmein", "changeme", "trading", "xauusd", "gold",
+}
+
+
+def is_weak_password(password: str) -> bool:
+    """Heuristic weak-password check used for dashboard credentials."""
+    pw = str(password or "")
+    return pw.lower() in _COMMON_WEAK_PASSWORDS or len(pw) < 12

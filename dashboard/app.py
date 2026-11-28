@@ -1,23 +1,29 @@
-from pydantic import BaseModel
-from typing import Optional
 """
 Web Dashboard — FastAPI Application
 
 Real-time trading dashboard with WebSocket support.
 Serves the monitoring UI and provides REST/WS API endpoints.
+
+Security: every API route requires a login session (or a verified Telegram
+Mini App initData header) — see dashboard/security.py.
 """
 
+import asyncio
 import json
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from loguru import logger
+from pydantic import BaseModel, Field
 
-from config.settings import get_settings
+from config.settings import get_settings, DATA_DIR
+from dashboard.security import SESSION_COOKIE, SESSION_TTL_SECONDS, get_auth, same_origin
 from database import crud
 
 # ── App Setup ────────────────────────────────────────────────────────────
@@ -27,20 +33,144 @@ app = FastAPI(
     version="1.0.0",
 )
 
-# Protect against Cross-Origin Request Forgery (CORS restriction)
+_dash_port = get_settings().dashboard.port
+
+# Only the dashboard's own origin may make credentialed cross-origin calls
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-        "http://localhost:8080",
-        "http://127.0.0.1:8080",
+        f"http://localhost:{_dash_port}",
+        f"http://127.0.0.1:{_dash_port}",
     ],
     allow_credentials=True,
     allow_methods=["GET", "POST"],
-    allow_headers=["*"],
+    allow_headers=["Content-Type", "X-Requested-With", "X-Telegram-Init-Data"],
 )
 
 STATIC_DIR = Path(__file__).parent / "static"
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+PUBLIC_PATHS = {"/login", "/api/login", "/twa", "/favicon.ico"}
+_MUTATING = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _is_authenticated(request: Request) -> bool:
+    auth = get_auth()
+    return auth.verify_session(request.cookies.get(SESSION_COOKIE)) or auth.verify_telegram_init_data(
+        request.headers.get("x-telegram-init-data")
+    )
+
+
+@app.middleware("http")
+async def security_middleware(request: Request, call_next):
+    """Authentication + CSRF gate + security headers for every HTTP request."""
+    path = request.url.path
+    public = path in PUBLIC_PATHS or path.startswith("/static/")
+
+    if request.method in _MUTATING:
+        # Custom header forces a CORS pre-flight for cross-site callers (refused),
+        # and Origin/Referer must match our own host when the browser sends it.
+        if request.headers.get("x-requested-with") != "XMLHttpRequest":
+            return JSONResponse({"error": "Missing X-Requested-With header"}, status_code=403)
+        if not same_origin(request.headers.get("origin") or request.headers.get("referer"), request.headers.get("host")):
+            return JSONResponse({"error": "Cross-origin request blocked"}, status_code=403)
+
+    if not public and not _is_authenticated(request):
+        if path.startswith("/api/"):
+            return JSONResponse({"error": "Authentication required"}, status_code=401)
+        return RedirectResponse("/login", status_code=303)
+
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "same-origin"
+    response.headers["Cache-Control"] = "no-store" if path.startswith("/api/") else response.headers.get("Cache-Control", "no-cache")
+    if path != "/twa":  # Telegram Web embeds the Mini App in an iframe
+        response.headers["X-Frame-Options"] = "DENY"
+    return response
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(..., max_length=128)
+    password: str = Field(..., max_length=256)
+
+
+@app.get("/login")
+async def login_page():
+    return FileResponse(str(STATIC_DIR / "login.html"))
+
+
+@app.post("/api/login")
+async def login(req: LoginRequest, request: Request):
+    auth = get_auth()
+    ip = _client_ip(request)
+    if auth.login_rate_limited(ip):
+        return JSONResponse({"error": "Too many attempts — try again in a few minutes"}, status_code=429)
+    if not auth.check_credentials(req.username, req.password):
+        auth.record_failed_login(ip)
+        return JSONResponse({"error": "Invalid username or password"}, status_code=401)
+    auth.clear_failed_logins(ip)
+    response = JSONResponse({"success": True})
+    response.set_cookie(
+        SESSION_COOKIE,
+        auth.issue_session(req.username),
+        max_age=SESSION_TTL_SECONDS,
+        httponly=True,
+        samesite="strict",
+        secure=request.url.scheme == "https",
+        path="/",
+    )
+    logger.info(f"Dashboard login from {ip}")
+    return response
+
+
+@app.post("/api/logout")
+async def logout():
+    response = JSONResponse({"success": True})
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    return response
+
+
+@app.get("/api/health")
+async def get_health():
+    """Live bot heartbeat + safety guardian state (from the trading process)."""
+    result = {"heartbeat": None, "heartbeat_age_seconds": None, "guardian": None, "kill_switch": False}
+    hb_path = DATA_DIR / "heartbeat.json"
+    try:
+        if hb_path.exists():
+            hb = json.loads(hb_path.read_text(encoding="utf-8"))
+            result["heartbeat"] = hb
+            ts = datetime.fromisoformat(hb["time"])
+            result["heartbeat_age_seconds"] = round((datetime.now(timezone.utc) - ts).total_seconds(), 1)
+    except Exception as e:
+        logger.debug(f"Heartbeat read failed: {e}")
+    try:
+        g_path = DATA_DIR / "guardian_state.json"
+        if g_path.exists():
+            result["guardian"] = json.loads(g_path.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.debug(f"Guardian state read failed: {e}")
+    kill_file = str(get_settings().guardian_params.get("kill_switch_file", "KILL_SWITCH"))
+    result["kill_switch"] = (DATA_DIR / kill_file).exists()
+    age = result["heartbeat_age_seconds"]
+    result["bot_alive"] = age is not None and age < 180
+    return JSONResponse(result)
+
+
+class KillSwitchRequest(BaseModel):
+    active: bool
+
+
+@app.post("/api/killswitch")
+async def set_kill_switch(req: KillSwitchRequest):
+    """Engage/release the persisted kill switch (blocks all new entries in the bot)."""
+    from core.guardian import TradingGuardian
+    g = TradingGuardian(params=get_settings().guardian_params, data_dir=DATA_DIR)
+    ok = g.set_kill_switch(req.active, reason="via dashboard")
+    return JSONResponse({"success": ok, "kill_switch": g.is_kill_switch_active()}, status_code=200 if ok else 500)
 
 # Connected WebSocket clients
 connected_clients: set[WebSocket] = set()
@@ -67,10 +197,11 @@ async def get_price():
         from core.mt5_connector import get_mt5_connector
         mt5 = get_mt5_connector()
         if mt5.connect(max_retries=1, retry_delay=0.1):
-            tick = mt5.get_symbol_ticker("XAUUSD")
+            symbol = get_settings().symbol
+            tick = mt5.get_symbol_ticker(symbol)
             if tick:
                 return JSONResponse({
-                    "symbol": "XAUUSD",
+                    "symbol": symbol,
                     "bid": tick.get("bid"),
                     "ask": tick.get("ask"),
                     "spread_pips": tick.get("spread_pips"),
@@ -82,8 +213,8 @@ async def get_price():
 
 
 @app.post("/api/close_position")
-async def close_position(ticket: int):
-    """Close a specific position remotely via ticket."""
+async def close_position_twa(ticket: int):
+    """Close a specific position remotely via ticket (Telegram Mini App)."""
     try:
         from core.mt5_connector import get_mt5_connector
         mt5 = get_mt5_connector()
@@ -100,7 +231,7 @@ async def close_position(ticket: int):
 
 
 class VoiceCommandRequest(BaseModel):
-    command: str
+    command: str = Field(..., max_length=500)
 
 
 @app.post("/api/twa/voice_command")
@@ -269,22 +400,24 @@ async def get_recent_news():
 
 
 class OrderRequest(BaseModel):
-    action: str
-    volume: float
-    target_price: Optional[float] = None
-    sl_pips: Optional[float] = None
-    tp_pips: Optional[float] = None
+    action: str = Field(..., max_length=20)
+    volume: float = Field(..., gt=0, le=100)
+    target_price: Optional[float] = Field(default=None, ge=0)
+    sl_pips: Optional[float] = Field(default=None, ge=0, le=100000)
+    tp_pips: Optional[float] = Field(default=None, ge=0, le=100000)
 
 
 @app.get("/api/chart")
 async def get_chart_data(timeframe: str = "H1", count: int = 150):
     """Get real OHLCV candlestick data from MT5 for TradingView Lightweight Charts."""
     try:
-        from core.mt5_connector import get_mt5_connector
+        from core.mt5_connector import get_mt5_connector, TIMEFRAME_MAP
+        tf = timeframe.upper()
+        if tf not in TIMEFRAME_MAP:
+            return JSONResponse({"error": f"Invalid timeframe {timeframe}"}, status_code=400)
         mt5 = get_mt5_connector()
         if mt5.connect(max_retries=1, retry_delay=0.1):
-            tf = timeframe.upper()
-            df = mt5.get_rates(timeframe=tf, count=min(count, 500), auto_reconnect=False)
+            df = mt5.get_rates(timeframe=tf, count=max(1, min(count, 500)), auto_reconnect=False)
             if df is not None and not df.empty:
                 candles = []
                 for idx, row in df.iterrows():
@@ -398,7 +531,7 @@ async def set_trading_mode(req: ModeRequest):
 
 
 @app.post("/api/close-position/{ticket}")
-async def close_position(ticket: int):
+async def close_position_dashboard(ticket: int):
     """Close a specific open position and sync deals immediately."""
     try:
         from core.mt5_connector import get_mt5_connector
@@ -479,13 +612,20 @@ async def place_manual_order(req: OrderRequest):
         from core.mt5_connector import get_mt5_connector
         mt5 = get_mt5_connector()
         if mt5.connect(max_retries=1, retry_delay=0.1):
-            symbol = "XAUUSD"
+            settings = get_settings()
+            symbol = settings.symbol
             tick = mt5.get_current_tick(symbol)
             if not tick:
-                return JSONResponse({"success": False, "error": "Could not fetch live XAUUSD tick"}, status_code=400)
+                return JSONResponse({"success": False, "error": f"Could not fetch live {symbol} tick"}, status_code=400)
 
             act = req.action.upper()
-            vol = max(0.01, round(req.volume, 2))
+            max_lot = float(settings.risk_params.get("max_lot_size", 0.10))
+            vol = round(req.volume, 2)
+            if vol < 0.01 or vol > max_lot:
+                return JSONResponse(
+                    {"success": False, "error": f"Volume must be between 0.01 and the configured max lot ({max_lot})"},
+                    status_code=400,
+                )
             pip = 0.10
 
             if act in ["BUY", "SELL"]:
@@ -638,38 +778,51 @@ async def get_market_barometer():
         return JSONResponse({"success": False, "error": str(e)})
 
 
-@app.on_event("startup")
-async def start_realtime_streamer():
-    """Background task to broadcast real-time price updates to WebSocket subscribers."""
-    import asyncio
-    async def stream_loop():
-        from core.mt5_connector import get_mt5_connector
-        logger.info("📡 Starting real-time WebSocket market streamer")
-        mt5 = get_mt5_connector()
-        while True:
-            try:
-                clients = globals().get("connected_clients", set())
-                if clients:
-                    if mt5.connect(max_retries=1, retry_delay=0.1):
-                        tick = mt5.get_current_tick()
-                        if tick and "bid" in tick:
-                            await broadcast({
-                                "type": "price_update",
-                                "price": tick.get("bid", 0.0),
-                                "ask": tick.get("ask", 0.0),
-                                "spread": tick.get("spread", 0.0),
-                                "timestamp": int(datetime.now(timezone.utc).timestamp()),
-                            })
-            except Exception as e:
-                logger.debug(f"Streamer tick exception: {e}")
-            await asyncio.sleep(2.0)
+async def _price_stream_loop():
+    """Broadcast real-time price updates to WebSocket subscribers."""
+    from core.mt5_connector import get_mt5_connector
+    logger.info("📡 Starting real-time WebSocket market streamer")
+    mt5 = get_mt5_connector()
+    while True:
+        try:
+            clients = globals().get("connected_clients", set())
+            if clients:
+                if mt5.connect(max_retries=1, retry_delay=0.1):
+                    tick = mt5.get_current_tick()
+                    if tick and "bid" in tick:
+                        await broadcast({
+                            "type": "price_update",
+                            "price": tick.get("bid", 0.0),
+                            "ask": tick.get("ask", 0.0),
+                            "spread": tick.get("spread", 0.0),
+                            "timestamp": int(datetime.now(timezone.utc).timestamp()),
+                        })
+        except Exception as e:
+            logger.debug(f"Streamer tick exception: {e}")
+        await asyncio.sleep(2.0)
 
-    asyncio.create_task(stream_loop())
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    task = asyncio.create_task(_price_stream_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+
+
+app.router.lifespan_context = _lifespan
 
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
-    """WebSocket endpoint for real-time data streaming."""
+    """WebSocket endpoint for real-time data streaming (session cookie required)."""
+    origin = websocket.headers.get("origin")
+    if not get_auth().verify_session(websocket.cookies.get(SESSION_COOKIE)) or not same_origin(
+        origin, websocket.headers.get("host")
+    ):
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
     connected_clients.add(websocket)
     logger.info(f"WebSocket client connected ({len(connected_clients)} total)")
