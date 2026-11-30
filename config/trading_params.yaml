@@ -8,9 +8,11 @@ trading_modes:
     scalping_min_confluence: 65
     day_trading_min_confluence: 70
     swing_trading_min_confluence: 75
-    max_risk_per_trade_pct: 1.5
+    max_risk_per_trade_pct: 0.5
     max_daily_loss_pct: 3.0
     max_concurrent_trades: 2
+    max_positions_per_direction: 1
+    max_total_risk_pct: 2.0
     max_spread_points: 45
     default_lot_size: 0.01
     max_lot_size: 0.03
@@ -32,9 +34,11 @@ trading_modes:
     swing_trading_min_confluence: 60
     min_technical_score: 35
     max_slippage_points: 60
-    max_risk_per_trade_pct: 2.5
+    max_risk_per_trade_pct: 1.0
     max_daily_loss_pct: 5.0
     max_concurrent_trades: 4
+    max_positions_per_direction: 2
+    max_total_risk_pct: 4.0
     max_spread_points: 70
     default_lot_size: 0.02
     max_lot_size: 0.05
@@ -55,9 +59,11 @@ trading_modes:
     swing_trading_min_confluence: 45
     min_technical_score: 25
     max_slippage_points: 100
-    max_risk_per_trade_pct: 4.0
+    max_risk_per_trade_pct: 1.5
     max_daily_loss_pct: 8.0
     max_concurrent_trades: 6
+    max_positions_per_direction: 3
+    max_total_risk_pct: 8.0
     max_spread_points: 90
     default_lot_size: 0.03
     max_lot_size: 0.1
@@ -95,7 +101,8 @@ risk:
   default_lot_size: 0.01
   max_lot_size: 0.05
 scalping:
-  enabled: true
+  # v5 backtest: no edge after costs (E[R] ~ 0). Set true to re-enable.
+  enabled: false
   timeframes:
   - M5
   - M1
@@ -118,7 +125,8 @@ scalping:
   - new_york
   - london_ny_overlap
 day_trading:
-  enabled: true
+  # v5 backtest: no edge after costs (E[R] ~ 0). Set true to re-enable.
+  enabled: false
   timeframes:
   - H1
   - M15
@@ -141,7 +149,8 @@ day_trading:
   - london
   - new_york
 swing_trading:
-  enabled: true
+  # v5 backtest: no edge after costs (E[R] ~ 0). Set true to re-enable.
+  enabled: false
   timeframes:
   - D1
   - H4
@@ -163,6 +172,22 @@ swing_trading:
   - asian
   - london
   - new_york
+trend_pullback:
+  # Research-validated core strategy (see strategies/trend_pullback.py).
+  # H4 pullback to EMA20 inside a D1 trend; 2 ATR stop; 3 ATR chandelier trail.
+  enabled: true
+  timeframes:
+  - H4
+  - D1
+  ema_fast: 20
+  ema_slow: 50
+  d1_ema_fast: 50
+  d1_ema_trend: 200
+  atr_period: 14
+  atr_sl_multiplier: 2.0
+  safety_tp_r: 10.0
+  active_sessions: []
+  learner_gating: false
 regime:
   adx_period: 14
   adx_trending_threshold: 25
@@ -181,6 +206,7 @@ ai:
   label_horizon_bars: 5
   label_threshold_pct: 0.0018
   min_promotion_accuracy_margin: 0.0
+  min_balanced_accuracy: 0.4
 news:
   check_interval_minutes: 5
   sentiment_decay_hours: 6
@@ -233,6 +259,13 @@ trailing_stop:
   atr_trail_multiplier: 2.0
   trail_only_after_breakeven: true
   min_step_atr_fraction: 0.1
+  per_strategy:
+    trend_pullback:
+      # Let winners run: no breakeven jump / partial at 1.2R, trail from bar one.
+      breakeven_trigger_rr: 999
+      partial_close_pct: 0
+      atr_trail_multiplier: 3.0
+      trail_only_after_breakeven: false
 telegram:
   max_alerts_per_minute: 2
   daily_summary_time: '21:00'
@@ -263,3 +296,9 @@ smart_exit:
   pre_event_lock_min_r: 0.3
   pre_event_cut_loss_r: 0.5
   structural_break_atr: 1.2
+  # H1 noise must not cut an H4 trend trade
+  structural_exit_strategies:
+  - scalping
+  - day_trading
+  - swing_trading
+  - unknown

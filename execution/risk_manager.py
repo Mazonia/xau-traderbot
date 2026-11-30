@@ -282,7 +282,8 @@ class RiskManager:
             logger.warning(f"⚠️ DRAWDOWN WARNING: {dd_pct:.1f}% below peak — position sizes will be halved")
 
         # ── 8. Strategy Suspension Check (Win-Rate Gating & Loss-Streak Cooldowns) ──
-        if strategy and self.trade_learner is not None:
+        from strategies.decision import learner_gating_enabled
+        if strategy and self.trade_learner is not None and learner_gating_enabled(strategy):
             try:
                 if self.trade_learner.is_strategy_suspended(strategy):
                     return False, f"Strategy '{strategy}' is SUSPENDED by win-rate gating (rolling win rate < 30%)"
@@ -457,6 +458,70 @@ class RiskManager:
                 return False, f"SL distance ({sl_distance:.2f}) below broker minimum ({stops_level:.2f})"
 
         return True, "Trade validated successfully"
+
+    # ── Portfolio exposure ──────────────────────────────────────────────
+    #
+    # Every strategy trades the same instrument, so a scalp, a day trade and a
+    # swing all long gold are ONE bet sized three times. The live record showed
+    # exactly this: 101 of 132 trades were same-direction re-entries within an
+    # hour, and they produced ~90% of the losses.
+
+    @property
+    def max_positions_per_direction(self) -> int:
+        return int(get_settings().risk_params.get("max_positions_per_direction", 2))
+
+    @property
+    def max_total_risk_pct(self) -> float:
+        return float(get_settings().risk_params.get("max_total_risk_pct", 4.0))
+
+    def position_risk_amount(self, pos: dict) -> float:
+        """Money lost if this position's stop is hit (0 once the stop protects entry)."""
+        entry = float(pos.get("price_open", 0.0) or 0.0)
+        sl = float(pos.get("sl", 0.0) or 0.0)
+        direction = pos.get("type", "BUY")
+        volume = float(pos.get("volume", 0.0) or 0.0)
+        if not sl or not entry or volume <= 0:
+            # No stop = unbounded risk; count it as a full per-trade budget
+            account = self.mt5.get_account_info() or {}
+            return float(account.get("balance", 0.0)) * self.max_risk_pct / 100
+        if (direction == "BUY" and sl >= entry) or (direction == "SELL" and sl <= entry):
+            return 0.0
+        exact = None
+        try:
+            exact = self.mt5.calc_loss_for_volume(direction, volume, entry, sl)
+        except Exception:
+            pass
+        if _is_number(exact) and exact > 0:
+            return float(exact)
+        info = self.mt5.get_symbol_info() or {}
+        return abs(entry - sl) * float(info.get("trade_contract_size", 100) or 100) * volume
+
+    def _own_positions(self, symbol: str | None = None) -> list[dict]:
+        getter = getattr(self.mt5, "get_managed_positions", None)
+        try:
+            positions = getter() if callable(getter) else self.mt5.get_open_positions(symbol)
+        except Exception:
+            positions = self.mt5.get_open_positions(symbol)
+        return positions if isinstance(positions, list) else []
+
+    def check_exposure(self, direction: str, new_risk_amount: float, symbol: str | None = None) -> tuple[bool, str]:
+        """Reject entries that would stack the same bet or exceed the total open-risk budget."""
+        positions = self._own_positions(symbol)
+        same_side = [p for p in positions if p.get("type") == direction]
+        if len(same_side) >= self.max_positions_per_direction:
+            return False, (f"Exposure cap: {len(same_side)} {direction} position(s) already open "
+                           f"(max {self.max_positions_per_direction} per direction)")
+
+        account = self.mt5.get_account_info() or {}
+        balance = float(account.get("balance", 0.0) or 0.0)
+        if balance <= 0:
+            return True, ""
+        open_risk = sum(self.position_risk_amount(p) for p in positions)
+        budget = balance * self.max_total_risk_pct / 100
+        if open_risk + max(0.0, new_risk_amount) > budget:
+            return False, (f"Exposure cap: open risk ${open_risk:,.2f} + new ${new_risk_amount:,.2f} "
+                           f"> {self.max_total_risk_pct}% budget (${budget:,.2f})")
+        return True, ""
 
     def check_conflicting_positions(
         self,

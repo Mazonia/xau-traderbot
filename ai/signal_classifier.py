@@ -41,6 +41,21 @@ class SignalClassifier:
         tf = str(self.metadata.get("timeframe") or self._configured_timeframe or "M15").upper()
         return tf
 
+    @property
+    def has_skill(self) -> bool:
+        """
+        True only if the deployed model demonstrably beats chance on held-out
+        data. A 3-class model with ~34% balanced accuracy is a coin toss — its
+        votes and "invalidation" exits would just inject noise into trading.
+        Threshold: ai.min_balanced_accuracy (default 0.40; chance = 0.333).
+        """
+        metrics = (self.metadata or {}).get("metrics", {}) or {}
+        bal = metrics.get("balanced_accuracy")
+        if bal is None:
+            return False
+        min_bal = float(get_settings().ai_params.get("min_balanced_accuracy", 0.40))
+        return float(bal) >= min_bal
+
     def train(self, df: pd.DataFrame) -> dict:
         """Train the XGBoost classifier with proper regularization and cross-validation."""
         try:

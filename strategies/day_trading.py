@@ -309,7 +309,7 @@ class DayTradingStrategy(BaseStrategy):
         entry_price: float,
     ) -> tuple[float, float]:
         """Calculate ATR-based SL and TP for day trading."""
-        atr = float(df["atr"].iloc[-1]) if "atr" in df.columns and not pd.isna(df["atr"].iloc[-1]) else 2.0
+        atr = self.atr_of(df) or 2.0
 
         sl_distance = atr * self.atr_sl_multiplier
         tp_distance = sl_distance * self.rr_ratio

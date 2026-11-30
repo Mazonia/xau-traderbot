@@ -45,7 +45,10 @@ class SignalAggregator:
     The confluence score determines whether a trade should be executed.
     """
 
-    def __init__(self):
+    def __init__(self, adaptive: bool = True):
+        # adaptive=False keeps the configured weights fixed (backtests must not
+        # read — or depend on — the live bot's self-learning state).
+        self.adaptive = adaptive
         settings = get_settings()
         weights = settings.confluence_weights
 
@@ -86,15 +89,16 @@ class SignalAggregator:
             ConfluenceResult with final score and execution decision.
         """
         # Dynamically synchronize with self-learning adaptive weights
-        try:
-            from ai.trade_learner import trade_learner
-            cw = trade_learner.get_confluence_weights()
-            self.technical_weight = cw.get("technical", self.technical_weight)
-            self.ai_weight = cw.get("ai_prediction", self.ai_weight)
-            self.sentiment_weight = cw.get("sentiment", self.sentiment_weight)
-            self.regime_weight = cw.get("regime", self.regime_weight)
-        except Exception:
-            pass
+        if self.adaptive:
+            try:
+                from ai.trade_learner import trade_learner
+                cw = trade_learner.get_confluence_weights()
+                self.technical_weight = cw.get("technical", self.technical_weight)
+                self.ai_weight = cw.get("ai_prediction", self.ai_weight)
+                self.sentiment_weight = cw.get("sentiment", self.sentiment_weight)
+                self.regime_weight = cw.get("regime", self.regime_weight)
+            except Exception:
+                pass
         reasons = list(strategy_signal.reasons)
 
         # ── 1. Technical Score (from strategy) ───────────────────────────

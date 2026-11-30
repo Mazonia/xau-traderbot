@@ -240,6 +240,9 @@ class Settings(BaseSettings):
                 params["max_lot_size"] = mode_cfg["max_lot_size"]
             if "max_slippage_points" in mode_cfg:
                 params["max_slippage_points"] = mode_cfg["max_slippage_points"]
+            for key in ("max_positions_per_direction", "max_total_risk_pct"):
+                if key in mode_cfg:
+                    params[key] = mode_cfg[key]
         return params
 
     @property
@@ -316,6 +319,13 @@ class Settings(BaseSettings):
     @property
     def trailing_stop_params(self) -> dict:
         return self.trading_params.get("trailing_stop", {})
+
+    def trailing_params_for(self, strategy: str | None) -> dict:
+        """Trailing/breakeven rules for one strategy: global block + per_strategy overrides."""
+        base = dict(self.trailing_stop_params or {})
+        per = (base.pop("per_strategy", {}) or {}).get(str(strategy or ""), {}) or {}
+        base.update(per)
+        return base
 
     @property
     def session_config(self) -> dict:

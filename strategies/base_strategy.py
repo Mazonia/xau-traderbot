@@ -81,6 +81,29 @@ class BaseStrategy(ABC):
         self._min_confluence_score_override: Optional[float] = None
         self._default_sessions = params.get("active_sessions", [])
         self._last_signal: Optional[TradingSignal] = None
+        # Clock used by time-of-day filters. The live bot / backtester set it
+        # before each evaluation; None means "use the wall clock".
+        self.now_utc: Optional[datetime] = None
+
+    def current_time(self) -> datetime:
+        return self.now_utc or datetime.now(timezone.utc)
+
+    @staticmethod
+    def atr_of(df: pd.DataFrame, period: int = 14) -> Optional[float]:
+        """
+        Latest ATR of ``df``. Computes it when the column is missing instead of
+        silently falling back to a constant — a missing column used to size
+        every stop at a hard-coded $1.50/$4/$15 regardless of volatility.
+        """
+        try:
+            if "atr" in df.columns and not pd.isna(df["atr"].iloc[-1]):
+                val = float(df["atr"].iloc[-1])
+            else:
+                from analysis.technical import TechnicalAnalyzer
+                val = float(TechnicalAnalyzer.add_atr(df[["high", "low", "close"]].copy(), period)["atr"].iloc[-1])
+            return val if val == val and val > 0 else None
+        except Exception:
+            return None
 
     def _check_mode_sync(self):
         """Ensure overrides are reset if the trading mode changes."""
@@ -155,7 +178,7 @@ class BaseStrategy(ABC):
         return 35.0
 
     @abstractmethod
-    def analyze(self, df: pd.DataFrame) -> dict:
+    def analyze(self, df: pd.DataFrame, higher_tf_df: Optional[pd.DataFrame] = None) -> dict:
         """
         Analyze market data and compute strategy-specific indicators.
 

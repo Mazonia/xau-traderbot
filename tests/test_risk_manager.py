@@ -118,19 +118,19 @@ def test_trading_modes_switching(mock_mt5):
     # Safe Mode
     settings.set_active_mode("safe")
     rm = RiskManager(mock_mt5)
-    assert rm.max_risk_pct == 1.5
+    assert rm.max_risk_pct == 0.5
     assert rm.max_spread == 45.0
     assert rm.max_concurrent == 2
 
     # Moderate Mode
     settings.set_active_mode("moderate")
-    assert rm.max_risk_pct == 2.5
+    assert rm.max_risk_pct == 1.0
     assert rm.max_spread == 70.0
     assert rm.max_concurrent == 4
 
     # Aggressive Mode
     settings.set_active_mode("aggressive")
-    assert rm.max_risk_pct == 4.0
+    assert rm.max_risk_pct == 1.5
     assert rm.max_spread == 90.0
     assert rm.max_concurrent == 6
 

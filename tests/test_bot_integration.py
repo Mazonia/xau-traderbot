@@ -34,7 +34,9 @@ class FakeMT5:
 
     # data
     def get_rates(self, symbol=None, timeframe="H1", count=500, auto_reconnect=True):
-        rng = np.random.default_rng(abs(hash(timeframe)) % 2**32)
+        # str hash() is randomized per process — use a stable seed so the
+        # generated regime (and therefore the test outcome) is deterministic.
+        rng = np.random.default_rng(sum(ord(ch) * 31 ** k for k, ch in enumerate(timeframe)) % 2**32)
         n = count
         drift = np.linspace(0, 60, n)
         close = 2600 + drift + np.cumsum(rng.normal(0, 0.8, n))
@@ -147,19 +149,21 @@ async def test_cycle_with_kill_switch_still_manages_positions(bot_factory, tmp_p
 
 
 @pytest.mark.anyio
-async def test_cycle_executes_order_with_valid_risk_when_confluence_passes(bot_factory, tmp_path):
+async def test_cycle_executes_order_with_valid_risk_when_confluence_passes(bot_factory, tmp_path, monkeypatch):
     from strategies.base_strategy import SignalDirection, TradingSignal
     now = datetime(2026, 11, 25, 14, 0, tzinfo=timezone.utc)
     bot, fake = bot_factory(now)
     for name, strat in bot.strategies.items():
         strat.min_confluence_score = 0.0  # force the confluence gate open
         if name == "day_trading":
+            strat.enabled = True  # disabled by default since v5; this test drives it explicitly
             strat.generate_signal = lambda df, analysis: TradingSignal(
                 direction=SignalDirection.BUY, strategy="day_trading", timeframe="H1", confidence=80,
                 entry_price=2660.1, stop_loss=2650.1, take_profit=2680.1, technical_score=80)
         else:
             strat.enabled = False
-    bot.trade_learner.screen_prospective_signal = lambda **k: (True, "ok", 0.0)
+    # trade_learner is a process-wide singleton: patch via monkeypatch so it is restored afterwards
+    monkeypatch.setattr(bot.trade_learner, "screen_prospective_signal", lambda **k: (True, "ok", 0.0))
     bot.regime_detector.is_strategy_recommended = lambda *a, **k: True
     patches = lambda: (patch("database.crud.get_daily_pnl", return_value=0.0),
                        patch("database.crud.get_open_trades", return_value=[]),

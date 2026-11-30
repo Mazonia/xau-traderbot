@@ -27,6 +27,8 @@ from core.state_store import StateStore
 def strategy_from_comment(comment: str) -> str:
     """Best-effort strategy attribution from an MT5 order comment."""
     c = str(comment or "").lower()
+    if "trend" in c:
+        return "trend_pullback"
     if "swing" in c:
         return "swing_trading"
     if "day" in c:
@@ -139,11 +141,11 @@ class TrailingStopManager:
             if callable(is_managed) and not is_managed(pos):
                 continue
             atr = current_atr
+            strat = strategy_from_comment(pos.get("comment", ""))
             if atr_by_strategy:
-                strat = strategy_from_comment(pos.get("comment", ""))
                 atr = atr_by_strategy.get(strat) or current_atr
             try:
-                self._update_position(pos, float(atr))
+                self._update_position(pos, float(atr), rules=self._rules_for(strat))
             except Exception as e:
                 logger.error(f"Trailing stop update failed for #{pos.get('ticket')}: {e}")
 
@@ -158,8 +160,23 @@ class TrailingStopManager:
             pass
         return 0.0
 
-    def _update_position(self, position: dict, current_atr: float):
+    def _rules_for(self, strategy: str) -> dict:
+        """Per-strategy overrides (trailing_stop.per_strategy.<name>) on top of the defaults."""
+        per = (get_settings().trailing_stop_params.get("per_strategy", {}) or {}).get(strategy, {}) or {}
+        return {
+            "breakeven_rr": float(per.get("breakeven_trigger_rr", self.breakeven_rr)),
+            "partial_close_pct": float(per.get("partial_close_pct", self.partial_close_pct)),
+            "atr_trail_multiplier": float(per.get("atr_trail_multiplier", self.atr_trail_multiplier)),
+            "trail_only_after_breakeven": bool(per.get("trail_only_after_breakeven", self.trail_only_after_breakeven)),
+        }
+
+    def _update_position(self, position: dict, current_atr: float, rules: Optional[dict] = None):
         """Update trailing stop for a single position."""
+        rules = rules or {}
+        breakeven_rr = rules.get("breakeven_rr", self.breakeven_rr)
+        partial_close_pct = rules.get("partial_close_pct", self.partial_close_pct)
+        atr_trail_multiplier = rules.get("atr_trail_multiplier", self.atr_trail_multiplier)
+        trail_only_after_breakeven = rules.get("trail_only_after_breakeven", self.trail_only_after_breakeven)
         ticket = position["ticket"]
         entry_price = position["price_open"]
         current_price = position["price_current"]
@@ -177,11 +194,11 @@ class TrailingStopManager:
 
         # ── 1. Breakeven & Partial Close ─────────────────────────────────
         if not risk_free and ticket not in self._breakeven_applied:
-            breakeven_target = initial_risk * self.breakeven_rr
+            breakeven_target = initial_risk * breakeven_rr
             if profit_distance >= breakeven_target:
                 # 1a. Lock in partial profit if configured and position is large enough
-                if ticket not in self._partial_closed and volume > 0.01 and self.partial_close_pct > 0:
-                    close_vol = round(volume * (self.partial_close_pct / 100.0), 2)
+                if ticket not in self._partial_closed and volume > 0.01 and partial_close_pct > 0:
+                    close_vol = round(volume * (partial_close_pct / 100.0), 2)
                     rem_vol = round(volume - close_vol, 2)
                     if close_vol >= 0.01 and rem_vol >= 0.01:
                         if self.mt5.close_position(ticket, volume=close_vol, comment="tp1_partial"):
@@ -189,7 +206,7 @@ class TrailingStopManager:
                             self._save_record(ticket, partial=True)
                             logger.success(
                                 f"💰 TP1 Partial Profit Secured on #{ticket} | "
-                                f"Closed {close_vol} lots ({self.partial_close_pct}%) @ {current_price:.2f}"
+                                f"Closed {close_vol} lots ({partial_close_pct}%) @ {current_price:.2f}"
                             )
 
                 # 1b. Move SL to breakeven (entry ± spread buffer)
@@ -216,17 +233,17 @@ class TrailingStopManager:
             risk_free = True
 
         # ── 2. ATR Trailing Stop ─────────────────────────────────────────
-        if self.trail_only_after_breakeven and not risk_free:
+        if trail_only_after_breakeven and not risk_free:
             return
         if current_atr <= 0:
             return
 
-        trail_distance = max(current_atr * self.atr_trail_multiplier, self._min_stop_distance())
+        trail_distance = max(current_atr * atr_trail_multiplier, self._min_stop_distance())
         min_step = current_atr * self.min_step_atr_fraction
 
         if is_buy:
             proposed_sl = round(current_price - trail_distance, 2)
-            locks_profit = proposed_sl >= entry_price or not self.trail_only_after_breakeven
+            locks_profit = proposed_sl >= entry_price or not trail_only_after_breakeven
             if proposed_sl > current_sl + min_step and proposed_sl < current_price and locks_profit:
                 if self.mt5.modify_position(ticket, sl=proposed_sl, tp=current_tp):
                     logger.debug(
@@ -235,7 +252,7 @@ class TrailingStopManager:
                     )
         else:
             proposed_sl = round(current_price + trail_distance, 2)
-            locks_profit = proposed_sl <= entry_price or not self.trail_only_after_breakeven
+            locks_profit = proposed_sl <= entry_price or not trail_only_after_breakeven
             if proposed_sl < current_sl - min_step and proposed_sl > current_price and locks_profit:
                 if self.mt5.modify_position(ticket, sl=proposed_sl, tp=current_tp):
                     logger.debug(

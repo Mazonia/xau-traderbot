@@ -56,6 +56,23 @@ An institutional-grade, capital-preserving autonomous AI trading bot designed fo
 
 ## 🌟 Key Features & Innovations
 
+### 📐 v5. Evidence-Driven Trading: Validated Edge, Faithful Backtests, Exposure Caps
+v5 re-built the trading core around what the data supports. The new backtester feeds real MT5 history through the bot's actual decision code.
+
+| Strategy | Backtest (costs incl.) | Expectancy | Status |
+|---|---|---|---|
+| **Trend Pullback** (H4 entry, D1 trend, 3×ATR trail) | 2005–2026, 529 trades | **+0.30R/trade**, PF 1.59, t = 3.6; out-of-sample 2019+: +0.38R | ✅ **enabled** |
+| Scalping (M5) | Mar–Nov 2026, 685 trades | +0.003R | ⛔ disabled (no edge) |
+| Day trading (H1) | 2023–2026 | +0.03R (t = 1.1) with gate opened | ⛔ disabled |
+| Swing (H4) | 2016–2026 | +0.06R (t = 0.8) with gate opened | ⛔ disabled |
+
+- **Trend Pullback strategy** ([strategies/trend_pullback.py](strategies/trend_pullback.py)) enters when an H4 bar dips to EMA20 and closes back above it, with EMA20 > EMA50, inside a daily uptrend (D1 close > EMA200 and EMA50 > EMA200). Shorts mirror this. The stop is 2×ATR, and a 3×ATR chandelier trail lets winners run. No parameter was optimised: all 27 neighbouring settings were profitable, as were the 2012–15 bear market, longs and shorts. Expect about 25 trades a year, about 40% winners, and some losing years.
+- **One decision path** ([strategies/decision.py](strategies/decision.py)) is shared by the live bot and the backtester, so backtest results describe the code that actually trades.
+- **Stop-sizing bug fixed.** v4 handed strategies a frame without ATR, so every stop used a hard-coded fallback: $1.50 on scalps, $4 on day trades.
+- **Exposure caps.** These cover positions per direction and total open risk at the stops. Same-direction stacking caused about 90% of the historical losses.
+- **AI skill gate.** The XGBoost model only votes, penalises or triggers exits once its validation balanced accuracy is ≥ `ai.min_balanced_accuracy` (0.40). The deployed model scores 0.36, close to chance (0.33).
+- **Risk per trade** is resized to the measured worst drawdown of −16R: safe 0.5%, moderate 1%, aggressive 1.5%.
+
 ### 🛡️ 0. Safety Guardian, Secure Dashboard & Execution Integrity (v4.0)
 A persisted, account-level safety layer every new trade must pass — and it survives restarts:
 - **Kill switch**: `/killswitch on|off` in Telegram, the dashboard API, or simply create `data/KILL_SWITCH`. Blocks all new entries; open positions are still managed.
@@ -383,7 +400,19 @@ python -m pytest tests/ -v
 The suite runs fully isolated: it uses a temporary database and config copy and blanks every credential, so it is safe to run while the live bot is trading.
 
 ### 🔬 Run Multi-Timeframe Historical Backtests
-Simulate trading strategies on real historical MT5 price action with higher-timeframe trend confirmation:
+The v5 engine replays real MT5 history through the live decision code. Each strategy runs on its own timeframe and only sees closed bars. Fills happen at the next bar's open with the spread charged. Results are reported in R, with in-sample and out-of-sample splits:
+```bash
+# 1. Export candles from the running MT5 terminal (read-only, safe while the bot trades)
+python scripts/export_history.py
+
+# 2. Backtest (all strategies, or pick some; --set overrides config in memory only)
+python scripts/backtest.py
+python scripts/backtest.py --strategies trend_pullback --mode safe
+python scripts/backtest.py --strategies trend_pullback --set trend_pullback.atr_sl_multiplier=2.5
+```
+Rule of thumb: only enable a strategy whose E[R] is above 0 both in-sample and out-of-sample, with t > 2.
+
+Legacy scripts (single-timeframe, kept for reference):
 ```bash
 # Detailed audit on recent real MT5 market data (M5 & H1 multi-TF)
 python scripts/backtest_last_week_detailed.py

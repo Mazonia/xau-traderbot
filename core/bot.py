@@ -49,23 +49,18 @@ from execution.trailing_stop import TrailingStopManager, strategy_from_comment
 from news.news_fetcher import NewsFetcher
 from news.news_analyzer import NewsAnalyzer
 from strategies.day_trading import DayTradingStrategy
+from strategies.decision import STRATEGY_FRAMES as _STRATEGY_FRAMES, evaluate_strategy, learner_gating_enabled
 from strategies.regime_detector import RegimeDetector
 from strategies.scalping import ScalpingStrategy
 from strategies.signal_aggregator import SignalAggregator
 from strategies.swing_trading import SwingTradingStrategy
+from strategies.trend_pullback import TrendPullbackStrategy
 from notifications.telegram_bot import TelegramNotifier
 
 HEARTBEAT_FILE = DATA_DIR / "heartbeat.json"
 
 # Entry-block reasons that deserve a one-off Telegram risk alert when they start
 _ALERT_KEYWORDS = ("kill switch", "daily equity", "drawdown", "loss-streak")
-
-# strategy → (signal timeframe, higher timeframe)
-_STRATEGY_FRAMES = {
-    "scalping": ("M5", "H1"),
-    "day_trading": ("H1", "H4"),
-    "swing_trading": ("H4", "D1"),
-}
 
 
 def _atr_of(df) -> Optional[float]:
@@ -125,6 +120,7 @@ class TradingBot:
             "scalping": ScalpingStrategy(),
             "day_trading": DayTradingStrategy(),
             "swing_trading": SwingTradingStrategy(),
+            "trend_pullback": TrendPullbackStrategy(),
         }
 
         # ── AI & Self-Learning ───────────────────────────────────────────
@@ -183,6 +179,7 @@ class TradingBot:
             str(LOGS_DIR / "bot_{time:YYYY-MM-DD}.log"),
             rotation="1 day",
             retention="30 days",
+            compression="zip",  # daily logs reach 50 MB+; zipped they're ~5%
             level="DEBUG",
             format="{time:YYYY-MM-DD HH:mm:ss} | {level: <8} | {name}:{function} | {message}",
         )
@@ -403,7 +400,15 @@ class TradingBot:
         ai_df = closed.get(self.signal_classifier.timeframe)
         if ai_df is None:
             ai_df = closed.get("H1")
-        ai_prediction = self.signal_classifier.predict(ai_df) if ai_df is not None else {"direction": "HOLD", "confidence": 0.0}
+        raw_ai = self.signal_classifier.predict(ai_df) if ai_df is not None else {"direction": "HOLD", "confidence": 0.0}
+        if self.signal_classifier.has_skill:
+            ai_prediction = dict(raw_ai, validated=True)
+        else:
+            # Unvalidated model: treated as unavailable (no score, no penalty, no AI exits).
+            ai_prediction = None
+            if self._cycle_count % 120 == 1:
+                logger.info("🤖 AI model below skill threshold — ignored for entries/exits until a better model is promoted")
+        ai_info = ai_prediction or {"direction": "HOLD", "confidence": 0.0}
 
         # ── Step 6: Economic events & sentiment ──────────────────────────
         imminent, ev_name = self.economic_events.is_high_impact_imminent()
@@ -438,8 +443,8 @@ class TradingBot:
                 signal=best_signal,
                 confluence_score=best_confluence.total_score,
                 sentiment_score=sentiment.get("score", 0) if sentiment else 0,
-                ai_prediction=ai_prediction.get("direction", ""),
-                ai_confidence=ai_prediction.get("confidence", 0),
+                ai_prediction=ai_info.get("direction", "") if ai_prediction else "N/A",
+                ai_confidence=ai_info.get("confidence", 0),
                 regime=regime.regime.value if regime else "",
                 risk_modifier=regime.position_size_modifier if regime else 1.0,
             )
@@ -448,7 +453,7 @@ class TradingBot:
                 await self.telegram.send_trade_opened(result)
 
         # ── Step 9: Manage open positions (ALWAYS runs) ──────────────────
-        await self._manage_positions(regime, ai_prediction, atr_by_strategy, imminent, ev_name,
+        await self._manage_positions(regime, ai_info, atr_by_strategy, imminent, ev_name,
                                      df_h1=df_h1_atr, h1_atr=h1_atr)
 
         # ── Step 10: Periodic snapshot + heartbeat ───────────────────────
@@ -457,7 +462,8 @@ class TradingBot:
 
         self.last_cycle_info = {
             "regime": regime.regime.value if regime else None,
-            "ai": {"direction": ai_prediction.get("direction"), "confidence": round(float(ai_prediction.get("confidence", 0) or 0), 3)},
+            "ai": {"direction": raw_ai.get("direction"), "confidence": round(float(raw_ai.get("confidence", 0) or 0), 3),
+                   "validated": bool(ai_prediction)},
             "sentiment": sentiment.get("direction") if sentiment else None,
             "block_reason": block_reason,
             "sessions": active_sessions(now_utc, self.settings.session_config),
@@ -510,94 +516,46 @@ class TradingBot:
     # ── Strategy evaluation ──────────────────────────────────────────────
 
     def _evaluate_strategies(self, closed: dict, regime, ai_prediction: dict, sentiment, now_utc):
+        """Score every strategy through the shared decision path (identical to the backtester)."""
         best_signal, best_confluence = None, None
-        current_sessions = active_sessions(now_utc, self.settings.session_config)
         allow_counter = bool(self.settings.active_mode_config.get("allow_counter_trend", False))
+        regime_name = regime.regime.value if regime else "RANGING"
 
         for strategy_name, strategy in self.strategies.items():
-            if not strategy.enabled:
-                continue
-
-            allowed_sessions = getattr(strategy, "active_sessions", [])
-            if allowed_sessions and not any(s in current_sessions for s in allowed_sessions):
-                continue
-
-            if regime and not self.regime_detector.is_strategy_recommended(strategy_name, regime):
-                continue
-
             tf, htf = _STRATEGY_FRAMES[strategy_name]
             df = closed.get(tf)
             if df is None or len(df) < 60:
                 continue
-            higher_tf = closed.get(htf)
 
             # Act at most once per closed bar per strategy
             bar_time = str(df.index[-1])
             if self._attempted_bars.get(strategy_name) == bar_time:
                 continue
 
-            try:
-                analysis = strategy.analyze(df.copy(), higher_tf_df=higher_tf.copy() if higher_tf is not None else None)
-                signal = strategy.generate_signal(df, analysis)
-                strategy._last_signal = signal
-            except TypeError:
-                signal = strategy.run(df)
-            except Exception as e:
-                logger.error(f"Strategy {strategy_name} failed: {e}")
+            decision = evaluate_strategy(
+                strategy_name, strategy, df, closed.get(htf), regime,
+                ai_prediction=ai_prediction, sentiment=sentiment,
+                aggregator=self.signal_aggregator, regime_detector=self.regime_detector,
+                session_config=self.settings.session_config, allow_counter=allow_counter,
+                now_utc=now_utc, attention_scorer=self.attention_scorer,
+            )
+            if decision.reason.startswith("counter-trend"):
+                logger.info(f"🚫 Counter-trend signal vetoed: {strategy_name} — {decision.reason}")
+            if not decision.should_execute:
                 continue
-
-            if not signal.is_actionable:
-                continue
-            signal.metadata = dict(signal.metadata or {})
+            signal, confluence = decision.signal, decision.confluence
             signal.metadata["_bar_time"] = bar_time
 
-            trend_dir = regime.trend_direction if regime else "NEUTRAL"
-            regime_name = regime.regime.value if regime else "RANGING"
-            is_aligned = True
-            if regime_name != "RANGING":
-                if trend_dir == "UP" and signal.direction.value == "SELL":
-                    is_aligned = False
-                elif trend_dir == "DOWN" and signal.direction.value == "BUY":
-                    is_aligned = False
-
-            if not is_aligned and not allow_counter:
-                logger.info(
-                    f"🚫 Counter-trend signal vetoed: {signal.direction.value} {strategy_name} "
-                    f"in {regime_name} ({trend_dir} trend)"
+            if not learner_gating_enabled(strategy_name):
+                approved, guard_reason, penalty = True, "learner gating off for validated strategy", 0.0
+            else:
+                approved, guard_reason, penalty = self.trade_learner.screen_prospective_signal(
+                    strategy_name=strategy_name,
+                    direction=signal.direction.value,
+                    confluence_score=confluence.total_score,
+                    regime_val=regime_name,
+                    sentiment_score=sentiment.get("score", 0) if sentiment else 0.0,
                 )
-                continue
-
-            attention_analysis = self.attention_scorer.analyze_alignment(
-                df=df, signal_direction=signal.direction.value,
-            )
-
-            confluence = self.signal_aggregator.calculate_confluence(
-                strategy_signal=signal,
-                ai_prediction=ai_prediction,
-                sentiment=sentiment,
-                regime_analysis={
-                    "is_recommended": is_aligned,
-                    "position_modifier": regime.position_size_modifier if regime else 1.0,
-                    "regime": regime_name,
-                    "trend_direction": trend_dir,
-                    "allow_counter_trend": allow_counter,
-                    "adx": getattr(regime, "adx_value", 15.0) if regime else 15.0,
-                    "volatility": getattr(regime, "volatility_label", "NORMAL") if regime else "NORMAL",
-                },
-                attention_analysis=attention_analysis,
-                min_score=strategy.min_confluence_score,
-            )
-
-            if not confluence.should_execute:
-                continue
-
-            approved, guard_reason, penalty = self.trade_learner.screen_prospective_signal(
-                strategy_name=strategy_name,
-                direction=signal.direction.value,
-                confluence_score=confluence.total_score,
-                regime_val=regime_name,
-                sentiment_score=sentiment.get("score", 0) if sentiment else 0.0,
-            )
             if not approved:
                 logger.warning(f"🛡️ Signal Vetoed by Mistake Guard: {guard_reason}")
                 self._attempted_bars[strategy_name] = bar_time
@@ -691,6 +649,8 @@ class TradingBot:
         lock_r = float(cfg.get("pre_event_lock_min_r", 0.3))
         cut_r = float(cfg.get("pre_event_cut_loss_r", 0.5))
         break_atr = float(cfg.get("structural_break_atr", 1.2))
+        structural_strategies = set(cfg.get("structural_exit_strategies",
+                                            ["scalping", "day_trading", "swing_trading", "unknown"]))
 
         try:
             positions = self.mt5.get_managed_positions()
@@ -718,8 +678,8 @@ class TradingBot:
                     elif r_mult <= -cut_r:
                         should_exit, exit_reason = True, f"Pre-Event Adverse Cut ({event_name}) at {r_mult:+.2f}R"
 
-                # 2. High-conviction AI reversal
-                if not should_exit and strategy in ai_strategies:
+                # 2. High-conviction AI reversal (only from a model with proven skill)
+                if not should_exit and strategy in ai_strategies and ai_prediction.get("validated"):
                     ai_dir = ai_prediction.get("direction", "")
                     ai_conf = float(ai_prediction.get("confidence", 0.0) or 0.0)
                     if ai_conf >= ai_conf_threshold and (
@@ -728,7 +688,8 @@ class TradingBot:
                         should_exit, exit_reason = True, f"AI Invalidation: {ai_dir} conviction {ai_conf:.0%}"
 
                 # 3. Structural breakdown on closed H1 bars
-                if not should_exit and df_h1 is not None and len(df_h1) > 2 and profit < 0:
+                if (not should_exit and strategy in structural_strategies
+                        and df_h1 is not None and len(df_h1) > 2 and profit < 0):
                     latest_bar = df_h1.iloc[-1]
                     prev_bar = df_h1.iloc[-2]
                     if pos_type == "BUY" and latest_bar["close"] < prev_bar["low"]:
@@ -782,8 +743,9 @@ class TradingBot:
                 return
 
             now_utc = datetime.now(timezone.utc)
-            ai_dir = ai_prediction.get("direction", "")
-            ai_conf = float(ai_prediction.get("confidence", 0.0) or 0.0)
+            validated = bool(ai_prediction.get("validated"))
+            ai_dir = ai_prediction.get("direction", "") if validated else ""
+            ai_conf = float(ai_prediction.get("confidence", 0.0) or 0.0) if validated else 0.0
 
             for ord_data in pending_orders:
                 ticket = ord_data.get("ticket")

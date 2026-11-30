@@ -315,7 +315,7 @@ class SwingTradingStrategy(BaseStrategy):
         entry_price: float,
     ) -> tuple[float, float]:
         """Calculate wider ATR-based SL/TP for swing trading."""
-        atr = float(df["atr"].iloc[-1]) if "atr" in df.columns and not pd.isna(df["atr"].iloc[-1]) else 5.0
+        atr = self.atr_of(df) or 5.0
 
         sl_distance = atr * self.atr_sl_multiplier
         tp_distance = sl_distance * self.rr_ratio

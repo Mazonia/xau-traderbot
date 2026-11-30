@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [v5.0.0] - 2026-11-30 - Evidence-Driven Trading Core
+
+### 🔎 Why
+The live record was 132 trades, a 26.5% win rate and −$5,008:
+- 101 trades were same-direction re-entries within an hour. They produced −$4,430.
+- 103 trades were taken while the AI said HOLD. They produced −$8,183.
+- The AI model's validation accuracy was 34%, against a 46% majority baseline.
+
+There was no way to tell whether any strategy had an edge: the old backtester ran every strategy on one timeframe of synthetic data.
+
+### 🚨 Critical fix
+- **Every stop since v4 used a hard-coded fallback ATR.** `generate_signal()` received the raw frame without the `atr` column. The result was $1.50 scalp stops, $4 day-trade stops and $15 swing stops, whatever the volatility. Strategies now compute ATR when the column is missing (`BaseStrategy.atr_of`), and the analysed frame is passed on.
+
+### ✨ New
+- `backtesting/engine.py` + `scripts/backtest.py` form a faithful multi-timeframe backtester:
+  - Real MT5 history is replayed through the live decision code.
+  - It uses closed bars only, fills at the next open, and charges the spread on the correct side.
+  - It mirrors the live breakeven, partial, trail and structural-exit rules.
+  - It converts broker time to UTC.
+  - Results come in R, with in-sample/out-of-sample splits and t-stats.
+- `scripts/export_history.py` is a read-only candle export from the running terminal.
+- `strategies/decision.py` is the single per-strategy decision path, used by both the bot and the backtester.
+- **`trend_pullback` strategy** (H4 entry, D1 trend filter, 2×ATR stop, 3×ATR trail from the first bar): +0.30R per trade over 2005–2026 (529 trades, PF 1.59, t = 3.6), and +0.38R out-of-sample. Its trailing rules are set per strategy (`trailing_stop.per_strategy`), and the H1 structural exit and learner vetoes don't apply to it.
+- **Portfolio exposure caps**: `max_positions_per_direction` and `max_total_risk_pct` per mode.
+- **AI skill gate**: the model is ignored for entries, penalties and AI exits unless its balanced accuracy is ≥ `ai.min_balanced_accuracy` (0.40).
+- Rotated logs are zip-compressed (they reached 60 MB a day).
+
+### ⚙️ Changed defaults
+- Scalping, day trading and swing are **disabled**: backtest expectancy is ≈0R after costs. Set `enabled: true` to re-enable any of them.
+- Risk per trade is now safe 0.5% / moderate 1% / aggressive 1.5% (was 1.5 / 2.5 / 4), sized to the −16R worst historical drawdown.
+
+### 🧪 Tests
+- 16 new tests.
+- Fixed a flaky integration test (randomised `hash()` seed) and a leak of the global trade-learner patch.
+- 158 tests pass.
+
+---
+
 ## [v4.0.0] - 2026-11-28 - Safety Guardian, Secure Dashboard & Execution Integrity
 
 ### 🚨 Critical fixes

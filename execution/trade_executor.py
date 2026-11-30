@@ -179,6 +179,18 @@ class TradeExecutor:
             self._record_rejection(signal, direction, validation_reason, confluence_score, sentiment_score, entry_price)
             return None
 
+        # ── 5b. Portfolio exposure (same-direction stacking / total open risk) ──
+        ok_exposure, exposure_reason = True, ""
+        if isinstance(self.risk, RiskManager):
+            new_risk = self.risk.position_risk_amount({
+                "price_open": entry_price, "sl": stop_loss, "type": direction, "volume": lot_size,
+            })
+            ok_exposure, exposure_reason = self.risk.check_exposure(direction, new_risk, symbol)
+        if not ok_exposure:
+            logger.warning(exposure_reason)
+            self._record_rejection(signal, direction, exposure_reason, confluence_score, sentiment_score, entry_price)
+            return None
+
         # ── 6. Execute Trade ─────────────────────────────────────────────
         comment = f"{signal.strategy}|conf={confluence_score:.0f}"
 
@@ -300,7 +312,7 @@ class TradeExecutor:
                 if not resolved_strat:
                     raw_comment = position.get("comment", "")
                     resolved_strat = raw_comment.split("|")[0].replace("c_", "").replace("close_", "") if raw_comment else "scalping"
-                for s_valid in ("scalping", "day_trading", "swing_trading"):
+                for s_valid in ("trend_pullback", "scalping", "day_trading", "swing_trading"):
                     if s_valid in resolved_strat:
                         resolved_strat = s_valid
                         break

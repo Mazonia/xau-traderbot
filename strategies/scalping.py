@@ -174,7 +174,7 @@ class ScalpingStrategy(BaseStrategy):
 
         # ── Dead Asian Hours / Low Volume Shield ──────────────────────────
         vol_intensity = analysis.get("volume_intensity", 1.0)
-        now_hour = datetime.now(timezone.utc).hour
+        now_hour = self.current_time().astimezone(timezone.utc).hour
         is_asian_dead_hours = (now_hour >= 21 or now_hour < 7)
         if is_asian_dead_hours and vol_intensity < 1.0:
             reasons.append(
@@ -305,7 +305,7 @@ class ScalpingStrategy(BaseStrategy):
         entry_price: float,
     ) -> tuple[float, float]:
         """Calculate ATR-based SL and TP for scalping."""
-        atr = float(df["atr"].iloc[-1]) if "atr" in df.columns and not pd.isna(df["atr"].iloc[-1]) else 1.0
+        atr = self.atr_of(df) or 1.0
 
         sl_distance = atr * self.atr_sl_multiplier
         tp_distance = sl_distance * self.rr_ratio

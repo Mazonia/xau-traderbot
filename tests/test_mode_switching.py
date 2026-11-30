@@ -89,7 +89,7 @@ def test_risk_manager_dynamic_mode_adaptation():
 
         # Switch to Safe
         settings.set_active_mode("safe")
-        assert rm.max_risk_pct == 1.5
+        assert rm.max_risk_pct == 0.5
         assert rm.max_concurrent == 2
         assert rm.max_spread == 45.0
         assert rm.default_lot == 0.01
@@ -104,14 +104,14 @@ def test_risk_manager_dynamic_mode_adaptation():
         settings.set_active_mode("moderate")
         assert rm.default_lot == 0.02, "Override leaked into moderate mode!"
         assert rm.max_spread == 70.0, "Override leaked into moderate mode!"
-        assert rm.max_risk_pct == 2.5
+        assert rm.max_risk_pct == 1.0
         assert rm.max_concurrent == 4
 
         # Switch to Aggressive
         settings.set_active_mode("aggressive")
         assert rm.default_lot == 0.03
         assert rm.max_spread == 90.0
-        assert rm.max_risk_pct == 4.0
+        assert rm.max_risk_pct == 1.5
         assert rm.max_concurrent == 6
 
     finally:
