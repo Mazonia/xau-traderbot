@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [v5.1.1] - 2026-12-01 - Sizing & Simultaneous Signals
+
+### 🐛 Fixes
+- **Fixed lot cap was doing the sizing.** In aggressive mode `max_lot_size: 0.1` made a $95k account risk about 0.65% per trend trade instead of the configured 1.5%. A new per-mode `max_lot_per_10k` setting raises the cap with balance:
+  - safe 0.02, moderate 0.03, aggressive 0.04 lots per $10k.
+  - `max_lot_size` is now the minimum the cap can fall to.
+  - The risk % sizes trades again; the cap only binds on unusually tight stops.
+  - Drawdown scaling and trade validation use the same cap.
+- **Simultaneous signals lost a trade.** An H4 close is also an M15 close. When the trend and scalp strategies fired together, only one was executed. The 2-minute global cooldown then rejected the other and marked its bar as tried, so a trend setup could be lost to a scalp.
+  - The bot now executes every approved strategy in the cycle, in priority order: trend first, scalp last.
+  - The global cooldown now applies only to repeat fills of the same strategy.
+  - Different strategies are still limited by the exposure caps and conflicting-position checks.
+
+### 🧪 Tests
+- 3 new tests. 176 tests pass.
+
+---
+
 ## [v5.1.0] - 2026-12-01 - Intraday Scalper & Evidence-Based Learning
 
 ### 🔎 Why

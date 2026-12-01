@@ -236,7 +236,7 @@ class Settings(BaseSettings):
                 params["max_lot_size"] = mode_cfg["max_lot_size"]
             if "max_slippage_points" in mode_cfg:
                 params["max_slippage_points"] = mode_cfg["max_slippage_points"]
-            for key in ("max_positions_per_direction", "max_total_risk_pct"):
+            for key in ("max_positions_per_direction", "max_total_risk_pct", "max_lot_per_10k"):
                 if key in mode_cfg:
                     params[key] = mode_cfg[key]
         return params

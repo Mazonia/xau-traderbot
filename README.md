@@ -87,6 +87,8 @@ v5 re-built the trading core around what the data supports. The new backtester f
 - **Exposure caps.** These cover positions per direction and total open risk at the stops. Same-direction stacking caused about 90% of the historical losses.
 - **AI skill gate.** The XGBoost model only votes, penalises or triggers exits once its validation balanced accuracy is ≥ `ai.min_balanced_accuracy` (0.40). The deployed model scores 0.36, close to chance (0.33).
 - **Risk per trade** is resized to the measured worst drawdown of −16R: safe 0.5%, moderate 1%, aggressive 1.5%.
+- **Lot cap scales with balance** (v5.1.1): `max_lot_per_10k` is 0.02 / 0.03 / 0.04 lots per $10k for safe / moderate / aggressive. Risk % does the sizing, and the cap only catches unusually tight stops.
+- **Simultaneous signals** (v5.1.1): when the trend and scalp strategies fire on the same bar, both are executed, trend first.
 
 ### 🛡️ 0. Safety Guardian, Secure Dashboard & Execution Integrity (v4.0)
 A persisted, account-level safety layer every new trade must pass — and it survives restarts:

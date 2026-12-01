@@ -435,23 +435,24 @@ class TradingBot:
         block_reason = self._entry_block_reason(account, tick, regime, imminent, ev_name, now_utc)
         await self._report_block_transition(block_reason)
 
-        best_signal, best_confluence = None, None
+        candidates = []
         if block_reason is None:
-            best_signal, best_confluence = self._evaluate_strategies(
-                closed, regime, ai_prediction, sentiment, now_utc
-            )
+            candidates = self._evaluate_candidates(closed, regime, ai_prediction, sentiment, now_utc)
 
-        # ── Step 8: Execute ──────────────────────────────────────────────
-        if best_signal and best_confluence and best_confluence.should_execute:
-            self._attempted_bars[best_signal.strategy] = str(best_signal.metadata.get("_bar_time", ""))
-            risk_modifier = self._risk_modifier(best_signal.strategy, regime)
+        # ── Step 8: Execute every approved strategy (priority order) ─────
+        # An H4 close is also an M15 close, so the trend and scalp strategies
+        # can fire on the same cycle. Executing only the "best" one dropped the
+        # other's signal for that bar.
+        for signal, confluence in candidates:
+            self._attempted_bars[signal.strategy] = str(signal.metadata.get("_bar_time", ""))
+            risk_modifier = self._risk_modifier(signal.strategy, regime)
             result = None
             if risk_modifier <= 0:
-                logger.warning(f"Entry skipped: {best_signal.strategy} has a zero size multiplier (suspended)")
+                logger.warning(f"Entry skipped: {signal.strategy} has a zero size multiplier (suspended)")
             else:
                 result = self.trade_executor.execute_signal(
-                    signal=best_signal,
-                    confluence_score=best_confluence.total_score,
+                    signal=signal,
+                    confluence_score=confluence.total_score,
                     sentiment_score=sentiment.get("score", 0) if sentiment else 0,
                     ai_prediction=ai_info.get("direction", "") if ai_prediction else "N/A",
                     ai_confidence=ai_info.get("confidence", 0),
@@ -525,9 +526,18 @@ class TradingBot:
 
     # ── Strategy evaluation ──────────────────────────────────────────────
 
+    # Lower number = executed first when several strategies fire together:
+    # the rarer, higher-expectancy trend setup must never lose its bar to a scalp.
+    _PRIORITY = {"trend_pullback": 0, "swing_trading": 1, "day_trading": 2, "scalping": 3}
+
     def _evaluate_strategies(self, closed: dict, regime, ai_prediction: dict, sentiment, now_utc):
-        """Score every strategy through the shared decision path (identical to the backtester)."""
-        best_signal, best_confluence = None, None
+        """Highest-priority approved (signal, confluence), or (None, None)."""
+        candidates = self._evaluate_candidates(closed, regime, ai_prediction, sentiment, now_utc)
+        return candidates[0] if candidates else (None, None)
+
+    def _evaluate_candidates(self, closed: dict, regime, ai_prediction: dict, sentiment, now_utc) -> list:
+        """Every approved (signal, confluence), in execution-priority order."""
+        approved_list = []
         allow_counter = bool(self.settings.active_mode_config.get("allow_counter_trend", False))
         regime_name = regime.regime.value if regime else "RANGING"
 
@@ -573,14 +583,12 @@ class TradingBot:
                 self._attempted_bars[strategy_name] = bar_time
                 continue
 
-            effective_score = confluence.total_score - penalty
-            best_effective = getattr(best_confluence, "effective_score", None) if best_confluence else None
-            if best_confluence is None or effective_score > (best_effective if best_effective is not None else best_confluence.total_score):
-                confluence.effective_score = effective_score
-                best_signal = signal
-                best_confluence = confluence
+            confluence.effective_score = confluence.total_score - penalty
+            approved_list.append((signal, confluence))
 
-        return best_signal, best_confluence
+        approved_list.sort(key=lambda sc: (self._PRIORITY.get(sc[0].strategy, 9),
+                                           -getattr(sc[1], "effective_score", sc[1].total_score)))
+        return approved_list
 
     # ── Position management ──────────────────────────────────────────────
 

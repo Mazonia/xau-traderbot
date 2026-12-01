@@ -372,3 +372,51 @@ def test_mode_switch_keeps_yaml_comments():
         assert after.count("#") == before.count("#")
     finally:
         s.set_active_mode(original)
+
+
+# ── v5.1.1: lot cap scales with balance, simultaneous strategies ─────────
+
+
+def test_lot_cap_scales_with_balance(monkeypatch):
+    from execution.risk_manager import RiskManager
+    s = get_settings()
+    monkeypatch.setitem(s.trading_params, "active_mode", "aggressive")
+    rm = RiskManager(SimpleNamespace(get_account_info=lambda: {"balance": 95000.0}))
+    assert rm.max_lot == pytest.approx(0.1)
+    assert rm.effective_max_lot(95000.0) == pytest.approx(0.38)
+    assert rm.effective_max_lot(1000.0) == pytest.approx(0.1)   # fixed cap is the floor
+    assert rm.effective_max_lot() == pytest.approx(0.38)        # reads the account when no balance given
+
+
+def test_cooldown_does_not_block_a_different_strategy(monkeypatch):
+    from execution.risk_manager import RiskManager
+    rm = RiskManager(SimpleNamespace())
+    rm.record_trade_execution(strategy="scalping")
+    blocked, _ = rm.check_cooldown("scalping")
+    assert blocked
+    blocked, why = rm.check_cooldown("trend_pullback")
+    assert not blocked, why
+
+
+def test_simultaneous_signals_all_returned_trend_first(monkeypatch):
+    import core.bot as cb
+    from strategies.base_strategy import TradingSignal
+    from strategies.decision import Decision, RuleBasedConfluence
+
+    def fake_eval(name, strategy, df, *a, **k):
+        sig = TradingSignal(direction=SignalDirection.BUY, strategy=name, timeframe="X", confidence=100)
+        return Decision(signal=sig, confluence=RuleBasedConfluence(direction=SignalDirection.BUY, strategy_name=name))
+
+    monkeypatch.setattr(cb, "evaluate_strategy", fake_eval)
+    bot = cb.TradingBot.__new__(cb.TradingBot)
+    bot.settings = get_settings()
+    bot.strategies = {"scalping": object(), "trend_pullback": object()}
+    bot._attempted_bars = {}
+    bot.signal_aggregator = bot.regime_detector = bot.attention_scorer = None
+    bot.trade_learner = SimpleNamespace(screen_prospective_signal=lambda **k: (True, "ok", 0.0))
+    frame = pd.DataFrame({"close": np.ones(100)}, index=pd.date_range("2026-11-30", periods=100, freq="15min", tz="UTC"))
+    closed = {tf: frame for tf in ("M15", "H1", "H4", "D1")}
+    out = bot._evaluate_candidates(closed, None, None, None, datetime(2026, 11, 30, 12, tzinfo=timezone.utc))
+    assert [s.strategy for s, _ in out] == ["trend_pullback", "scalping"]
+    sig, _ = bot._evaluate_strategies(closed, None, None, None, datetime(2026, 11, 30, 12, tzinfo=timezone.utc))
+    assert sig.strategy == "trend_pullback"

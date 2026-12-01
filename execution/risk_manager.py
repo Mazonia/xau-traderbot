@@ -55,7 +55,12 @@ class RiskManager:
         self._last_reset_date = None
         self._last_trade_times: dict[str, datetime] = {}
         self._global_last_trade_time: Optional[datetime] = None
-        self.min_cooldown_seconds: int = 120  # 2 minutes global cooldown between trades
+        self._global_last_strategy: Optional[str] = None
+        # 2-minute pause after a trade for the SAME strategy family is covered by the
+        # per-strategy cooldown; the global one only stops back-to-back fills of
+        # one strategy (different strategies are independent, validated edges and
+        # are already limited by the exposure caps).
+        self.min_cooldown_seconds: int = 120
         self.strategy_cooldown_seconds: int = 300  # 5 minutes per-strategy cooldown
 
         self._drawdown_suspend = False
@@ -143,10 +148,31 @@ class RiskManager:
     def max_lot(self) -> float:
         return float(get_settings().risk_params.get("max_lot_size", 0.10))
 
+    def effective_max_lot(self, balance: Optional[float] = None) -> float:
+        """
+        Lot cap for this account: the fixed ``max_lot_size`` floor, raised in
+        proportion to balance by ``max_lot_per_10k`` when set. A fixed cap meant
+        a $95k account in aggressive mode risked ~0.65% instead of 1.5%: the cap,
+        not the risk budget, was sizing every trade. Scaled, the cap only binds
+        when a stop is unusually tight — its real job.
+        """
+        cap = self.max_lot
+        try:
+            per_10k = float(get_settings().risk_params.get("max_lot_per_10k", 0) or 0)
+        except (TypeError, ValueError):
+            per_10k = 0.0
+        if per_10k > 0:
+            if balance is None:
+                account = self.mt5.get_account_info() or {}
+                balance = float(account.get("balance", 0.0) or 0.0)
+            cap = max(cap, int(per_10k * balance / 10000.0 * 100) / 100.0)
+        return cap
+
     def record_trade_execution(self, strategy: str = "scalping"):
         """Record trade execution timestamp for cooldown enforcement."""
         now = datetime.now(timezone.utc)
         self._global_last_trade_time = now
+        self._global_last_strategy = strategy.lower()
         self._last_trade_times[strategy.lower()] = now
 
     def check_duplicate_strategy(self, strategy: str, symbol: str | None = None) -> tuple[bool, str]:
@@ -176,7 +202,8 @@ class RiskManager:
     def check_cooldown(self, strategy: str) -> tuple[bool, str]:
         """Check if trading cooldown is active."""
         now = datetime.now(timezone.utc)
-        if self._global_last_trade_time is not None:
+        same_strategy = self._global_last_strategy in (None, strategy.lower())
+        if self._global_last_trade_time is not None and same_strategy:
             elapsed_global = (now - self._global_last_trade_time).total_seconds()
             if elapsed_global < self.min_cooldown_seconds:
                 remaining = int(self.min_cooldown_seconds - elapsed_global)
@@ -374,9 +401,10 @@ class RiskManager:
                 return 0.0
 
         # Apply constraints
-        effective_max_lot = self.max_lot
+        account_max_lot = self.effective_max_lot(balance)
+        effective_max_lot = account_max_lot
         if drawdown_modifier < 1.0:
-            effective_max_lot = max(volume_min, round(self.max_lot * drawdown_modifier, 2))
+            effective_max_lot = max(volume_min, round(account_max_lot * drawdown_modifier, 2))
 
         lot_size = max(volume_min, raw_lot)
         lot_size = min(volume_max, lot_size)
@@ -447,8 +475,9 @@ class RiskManager:
         # 4. Lot size must be valid
         if lot_size <= 0:
             return False, "Lot size must be positive"
-        if lot_size > self.max_lot:
-            return False, f"Lot size ({lot_size}) exceeds max ({self.max_lot})"
+        max_allowed = self.effective_max_lot()
+        if lot_size > max_allowed + 1e-9:
+            return False, f"Lot size ({lot_size}) exceeds max ({max_allowed})"
 
         # 5. Check minimum stops level
         symbol_info = self.mt5.get_symbol_info(symbol)

@@ -16,6 +16,7 @@ trading_modes:
     max_spread_points: 45
     default_lot_size: 0.01
     max_lot_size: 0.03
+    max_lot_per_10k: 0.02  # cap grows with balance; risk % does the sizing
     pullback_tolerance_pct: 0.15
     min_technical_score: 45
     max_slippage_points: 35
@@ -42,6 +43,7 @@ trading_modes:
     max_spread_points: 70
     default_lot_size: 0.02
     max_lot_size: 0.05
+    max_lot_per_10k: 0.03
     pullback_tolerance_pct: 0.25
     active_sessions:
     - asian
@@ -67,6 +69,7 @@ trading_modes:
     max_spread_points: 90
     default_lot_size: 0.03
     max_lot_size: 0.1
+    max_lot_per_10k: 0.04
     pullback_tolerance_pct: 0.4
     active_sessions:
     - asian
