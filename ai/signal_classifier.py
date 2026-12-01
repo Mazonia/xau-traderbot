@@ -17,6 +17,16 @@ from analysis.technical import TechnicalAnalyzer
 from config.settings import get_settings, MODELS_DIR
 
 
+
+def _train_threads() -> int:
+    """XGBoost training threads (``ai.train_n_jobs``, default 4)."""
+    try:
+        from config.settings import get_settings
+        return max(1, int(get_settings().ai_params.get("train_n_jobs", 4) or 4))
+    except Exception:
+        return 4
+
+
 class SignalClassifier:
     """
     XGBoost-based signal classifier.
@@ -121,7 +131,9 @@ class SignalClassifier:
                     eval_metric="mlogloss",
                     early_stopping_rounds=30,
                     verbosity=0,
-                    n_jobs=-1,
+                    # A few threads, not all cores: the retrain runs inside the live
+                    # bot every 12h and used to pin every core (fans at full speed).
+                    n_jobs=_train_threads(),
                     random_state=42,
                 )
 

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [v5.1.2] - 2026-12-01 - Lower CPU use
+
+- **The H4 regime and the AI prediction are now computed once per closed bar, not every 30-second cycle.** Their inputs only change when a bar closes, so the results are identical.
+  - The AI prediction was about 90% of each cycle's CPU (~180 ms), even though the model is currently ignored for trading.
+  - The cache keys include the news-pause flag and the loaded model, so a news pause or a newly promoted model takes effect immediately.
+- **XGBoost training in `SignalClassifier.train` uses 4 threads instead of every core** (`ai.train_n_jobs`).
+- 1 new test. 177 tests pass.
+
+---
+
 ## [v5.1.1] - 2026-12-01 - Sizing & Simultaneous Signals
 
 ### 🐛 Fixes

@@ -218,6 +218,7 @@ ai:
   label_threshold_pct: 0.0018
   min_promotion_accuracy_margin: 0.0
   min_balanced_accuracy: 0.4
+  train_n_jobs: 4          # retrain threads; -1 (all cores) made the fans spin every 12h
 news:
   check_interval_minutes: 5
   sentiment_decay_hours: 6

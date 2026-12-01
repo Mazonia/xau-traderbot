@@ -154,6 +154,9 @@ class TradingBot:
         self._last_block_reason: Optional[str] = None
         self._last_market_open: Optional[bool] = None
         self._attempted_bars: dict[str, str] = {}
+        # Per-closed-bar caches: the regime (H4) and AI prediction (M15) only
+        # change when a new bar closes, but used to be recomputed every 30s.
+        self._bar_cache: dict[str, tuple] = {}
         self._retrain_lock = asyncio.Lock()
         self._news_lock = asyncio.Lock()
         self.last_cycle_info: dict = {}
@@ -396,16 +399,23 @@ class TradingBot:
 
         # ── Step 4: Market regime (H4) ───────────────────────────────────
         regime = None
-        if closed.get("H4") is not None:
-            df_h4_analyzed = self.technical.add_all_indicators(closed["H4"].copy())
-            regime = self.regime_detector.analyze(df_h4_analyzed)
+        if closed.get("H4") is not None and len(closed["H4"]):
+            regime_key = (str(closed["H4"].index[-1]), getattr(self.regime_detector, "_news_pause_active", None))
+            regime = self._per_bar(
+                "regime", regime_key,
+                lambda: self.regime_detector.analyze(self.technical.add_all_indicators(closed["H4"].copy())),
+            )
             self._last_regime = regime
 
         # ── Step 5: AI prediction on the timeframe the model was trained on ──
         ai_df = closed.get(self.signal_classifier.timeframe)
         if ai_df is None:
             ai_df = closed.get("H1")
-        raw_ai = self.signal_classifier.predict(ai_df) if ai_df is not None else {"direction": "HOLD", "confidence": 0.0}
+        if ai_df is not None and len(ai_df):
+            ai_key = (str(ai_df.index[-1]), id(getattr(self.signal_classifier, "_model", None)))
+            raw_ai = self._per_bar("ai", ai_key, lambda: self.signal_classifier.predict(ai_df))
+        else:
+            raw_ai = {"direction": "HOLD", "confidence": 0.0}
         if self.signal_classifier.has_skill:
             ai_prediction = dict(raw_ai, validated=True)
         else:
@@ -487,6 +497,18 @@ class TradingBot:
                 f"Sentiment: {sentiment.get('direction', 'N/A') if sentiment else 'N/A'} | "
                 f"Entries: {'BLOCKED — ' + block_reason if block_reason else 'open'}"
             )
+
+    def _per_bar(self, name: str, key, compute):
+        """Return the cached value for ``name`` while ``key`` (closed-bar time, ...) is unchanged."""
+        cache = getattr(self, "_bar_cache", None)
+        if cache is None:
+            cache = self._bar_cache = {}
+        hit = cache.get(name)
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        value = compute()
+        cache[name] = (key, value)
+        return value
 
     # ── Entry gate ───────────────────────────────────────────────────────
 

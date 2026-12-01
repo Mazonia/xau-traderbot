@@ -420,3 +420,17 @@ def test_simultaneous_signals_all_returned_trend_first(monkeypatch):
     assert [s.strategy for s, _ in out] == ["trend_pullback", "scalping"]
     sig, _ = bot._evaluate_strategies(closed, None, None, None, datetime(2026, 11, 30, 12, tzinfo=timezone.utc))
     assert sig.strategy == "trend_pullback"
+
+
+def test_regime_and_ai_are_computed_once_per_closed_bar():
+    from core.bot import TradingBot
+    bot = TradingBot.__new__(TradingBot)
+    calls = []
+    compute = lambda: calls.append(1) or len(calls)
+    assert bot._per_bar("ai", ("2026-12-01 10:00", 1), compute) == 1
+    assert bot._per_bar("ai", ("2026-12-01 10:00", 1), compute) == 1      # same bar: cached
+    assert bot._per_bar("ai", ("2026-12-01 10:15", 1), compute) == 2      # new bar: recomputed
+    assert bot._per_bar("ai", ("2026-12-01 10:15", 2), compute) == 3      # new model: recomputed
+    assert bot._per_bar("regime", ("2026-12-01 08:00", False), compute) == 4
+    assert bot._per_bar("regime", ("2026-12-01 08:00", True), compute) == 5  # news pause toggled
+    assert len(calls) == 5
