@@ -57,8 +57,8 @@ def test_reckless_loss_does_not_destroy_strategy_multiplier(learner):
     Crucial test: If a reckless gambler blows up their account with huge lots,
     the bot must NOT heavily penalize the strategy because the fault was sizing.
     """
-    # 1. Simulate a normal disciplined loss
-    learner.strategy_multipliers["scalping"] = 1.0
+    learner.reset_adaptive_state()
+    # 1. A normal disciplined loss is recorded as evidence
     normal_loss = {
         "ticket": 1001,
         "strategy": "scalping",
@@ -72,12 +72,11 @@ def test_reckless_loss_does_not_destroy_strategy_multiplier(learner):
         "confluence_score": 75.0,
     }
     learner.on_trade_closed(normal_loss)
-    normal_mult = learner.strategy_multipliers["scalping"]
-    # Normal loss should decay multiplier significantly (~0.78x)
-    assert normal_mult < 0.85
+    assert len(learner._ledger("scalping")) == 1
+    # One loss is within normal variance: no size cut while learning
+    assert learner.strategy_multipliers["scalping"] == 1.0
 
-    # 2. Reset and simulate reckless loss with same strategy
-    learner.strategy_multipliers["scalping"] = 1.0
+    # 2. A reckless-sizing loss is NOT evidence about the strategy
     reckless_loss = {
         "ticket": 1002,
         "strategy": "scalping",
@@ -91,12 +90,9 @@ def test_reckless_loss_does_not_destroy_strategy_multiplier(learner):
         "confluence_score": 75.0,
     }
     res = learner.on_trade_closed(reckless_loss)
-    reckless_mult = learner.strategy_multipliers["scalping"]
-
-    # Reckless multiplier should remain much higher because sanity_weight was 0.20
-    assert reckless_mult > normal_mult
-    assert reckless_mult > 0.90
-    assert res["category"] == "OVERSIZED_LOT_BLOWOUT"
+    assert len(learner._ledger("scalping")) == 1  # excluded from the live record
+    assert learner.strategy_multipliers["scalping"] == 1.0
+    assert res["category"] == "OVERSIZED_POSITION"
 
 
 def test_slippage_spread_expansion_diagnostic(learner):
@@ -114,7 +110,7 @@ def test_slippage_spread_expansion_diagnostic(learner):
         "confluence_score": 76.0,
     }
     res = learner.on_trade_closed(trade_data)
-    assert res["category"] == "SLIPPAGE_SPREAD_EXPANSION"
+    assert res["category"] == "SLIPPAGE_OR_GAP"
     assert res["r_multiple"] < -1.4
 
 

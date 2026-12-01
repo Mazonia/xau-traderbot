@@ -13,14 +13,14 @@
 ## Architecture & Technology Stack
 - **Machine Learning Engine:** XGBoost (300 estimators, reg_alpha=0.5, reg_lambda=2.0, min_child_weight=5) trained with 5-fold Purged TimeSeriesSplit and 20-bar purge gaps to prevent look-ahead leakage.
 - **Attention Scorer:** Temporal Self-Attention Market Scorer computing Attention Concentration Index (ACI) to dynamically tighten entry thresholds during market entropy.
-- **LLM Post-Mortem Intelligence:** Google Gemini 2.0 Flash integration analyzing trade failures and storing lessons into a ChromaDB vector database.
+- **Evidence-Based Self-Learning:** each strategy's live R-multiple record is compared with its backtest expectancy; size is adjusted and strategies are suspended only on statistically significant underperformance.
 - **Web Dashboard:** FastAPI + Uvicorn server providing live position telemetry, equity curves, strategy performance metrics, and TradingView charts.
 - **Execution Bridge:** MetaTrader5 Python package interfacing with direct broker execution via ECN/STP accounts.
 
 ## Capital Protection & Risk Management
-- **Multi-Timeframe Confirmation Gates:** Scalping setups (M5) require H1 trend agreement; day trading setups (H1) require H4 trend alignment; swing setups (H4) require D1 alignment.
+- **Multi-Timeframe Confirmation Gates:** Scalping (M15 RSI(2) dips) requires D1 and H1 trend agreement and is flat within 6 hours / by 20:00 UTC; the trend-pullback strategy (H4) requires the D1 trend.
 - **Dynamic Drawdown Scaling:** At 5% drawdown, risk per trade is halved. At 10% drawdown, a trading freeze locks out new entries.
-- **Streak Circuit Breakers:** 3 consecutive losses on any strategy trigger exponential cooldowns (15m, 30m, 60m, 120m).
+- **Streak Circuit Breakers:** account-wide pause after 3 consecutive losses; per-strategy cooldown after a losing streak that is improbable (< 1%) at the strategy's own win rate.
 - **Market Rollover Shield:** Blocks entries during wide-spread broker rollover hours (21:00 to 22:00 UTC).
 
 ## Quickstart & Installation

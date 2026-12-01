@@ -1020,19 +1020,29 @@ class MT5Connector:
             from_date = now - timedelta(days=30)
             deals = mt5.history_deals_get(from_date, now, position=ticket)
             if deals and len(deals) > 0:
-                close_deal = None
-                for d in reversed(deals):
-                    if hasattr(d, "entry") and d.entry == 1 and getattr(d, "position_id", 0) == ticket:
-                        close_deal = d
-                        break
-                if close_deal:
+                # Exit deals: DEAL_ENTRY_OUT (1) and DEAL_ENTRY_OUT_BY (3). A position
+                # closed in parts (e.g. the TP1 partial) has several; the P&L is their
+                # sum. Only reading the last one dropped the partial's profit from the
+                # DB, the stats and the learner.
+                exits = [d for d in deals
+                         if getattr(d, "entry", None) in (1, 3) and getattr(d, "position_id", 0) == ticket]
+                entries = [d for d in deals
+                           if getattr(d, "entry", None) == 0 and getattr(d, "position_id", 0) == ticket]
+                if exits:
+                    last = max(exits, key=lambda d: d.time)
+                    vol = sum(float(getattr(d, "volume", 0.0) or 0.0) for d in exits)
+                    vwap = (sum(float(d.price) * float(getattr(d, "volume", 0.0) or 0.0) for d in exits) / vol
+                            if vol > 0 else float(last.price))
+                    entry_commission = sum(float(getattr(d, "commission", 0.0) or 0.0) for d in entries)
                     return {
-                        "exit_price": float(close_deal.price),
-                        "profit": float(close_deal.profit),
-                        "swap": float(close_deal.swap),
-                        "commission": float(close_deal.commission),
-                        "comment": str(close_deal.comment),
-                        "time": datetime.fromtimestamp(close_deal.time, tz=timezone.utc),
+                        "exit_price": round(vwap, 2),
+                        "last_exit_price": float(last.price),
+                        "profit": sum(float(d.profit) for d in exits),
+                        "swap": sum(float(d.swap) for d in exits),
+                        "commission": sum(float(d.commission) for d in exits) + entry_commission,
+                        "comment": str(last.comment),
+                        "exit_deals": len(exits),
+                        "time": datetime.fromtimestamp(last.time, tz=timezone.utc),
                     }
         except Exception as e:
             logger.debug(f"Could not fetch history deal for position #{ticket}: {e}")

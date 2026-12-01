@@ -784,6 +784,59 @@ class TelegramNotifier:
 
         await self._safe_edit_or_reply(update, text=msg, reply_markup=keyboard, parse_mode="HTML")
 
+    @staticmethod
+    def format_learning_message(metrics: dict) -> str:
+        """HTML text for /learning: live edge vs backtest per strategy, exits, vetoes, lessons."""
+        import html as _html
+        labels = {"scalping": "Scalping (M15)", "trend_pullback": "Trend Pullback (H4)",
+                  "day_trading": "Day Trading", "swing_trading": "Swing"}
+        icons = {"LEARNING": "🧪", "HEALTHY": "✅", "UNDERPERFORMING": "⚠️", "SUSPENDED": "⛔", "PROBATION": "🩺"}
+        edge = metrics.get("edge_health", {}) or {}
+        msg = (
+            "🎓 <b>SELF-LEARNING — LIVE EDGE vs BACKTEST</b>\n"
+            f"{'━' * 28}\n\n"
+        )
+        if not edge:
+            msg += "<i>No active strategies with a live record yet.</i>\n\n"
+        for name, h in edge.items():
+            wr = f"{h['win_rate'] * 100:.0f}%" if h.get("win_rate") is not None else "-"
+            msg += (
+                f"{icons.get(h.get('status'), '•')} <b>{labels.get(name, name)}</b> — <code>{h.get('status')}</code>\n"
+                f"  Trades <code>{h.get('trades', 0)}</code> | win <code>{wr}</code> | "
+                f"total <code>{h.get('total_r', 0):+.1f}R</code>\n"
+                f"  Avg <code>{h.get('mean_r', 0):+.2f}R</code> vs backtest <code>{h.get('prior_r', 0):+.2f}R</code> "
+                f"(z <code>{h.get('z_vs_prior', 0):+.1f}</code>) → size <code>×{h.get('size_multiplier', 1):.2f}</code>\n"
+            )
+            ex = h.get("exits", {}) or {}
+            if ex.get("losers_reached_1r_pct") is not None:
+                msg += (f"  Exits: {ex['losers_reached_1r_pct']:.0f}% of losers were +1R first, "
+                        f"avg hold {ex.get('avg_hold_min', 0):.0f} min\n")
+            if ex.get("note"):
+                msg += f"  💡 <i>{_html.escape(ex['note'])}</i>\n"
+            if h.get("suspended_until"):
+                msg += f"  Suspended until <code>{str(h['suspended_until'])[:16]}</code> UTC\n"
+            msg += "\n"
+
+        vetoed = metrics.get("vetoed_contexts", []) or []
+        msg += f"<b>Evidence Guard:</b> <code>{len(vetoed)}</code> context(s) vetoed\n"
+        for v in vetoed[:3]:
+            msg += (f"  • {v['strategy']} {v['direction']} / {v['session']} / {v['regime_family']}: "
+                    f"{v['mean_r']:+.2f}R over {v['n']} (t {v['t_stat']:.1f})\n")
+
+        weights = metrics.get("adaptive_weights", {}) or {}
+        if weights:
+            msg += (f"\n<b>Confluence weights</b> (day/swing only): tech {weights.get('technical', 0):.0f}% · "
+                    f"AI {weights.get('ai_prediction', 0):.0f}% · news {weights.get('sentiment', 0):.0f}% · "
+                    f"regime {weights.get('regime', 0):.0f}%\n")
+
+        lessons = metrics.get("recent_lessons", []) or []
+        if lessons:
+            latest = lessons[0]
+            msg += (f"\n<b>Latest lesson</b> ({_html.escape(str(latest.get('category', '')))}):\n"
+                    f"<i>{_html.escape(str(latest.get('summary', '')))}</i>\n"
+                    f"→ {_html.escape(str(latest.get('rule', '')))}\n")
+        return msg
+
     async def _handle_learning(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle /learning command or callback button."""
         if not self._is_authorized(update):
@@ -796,43 +849,7 @@ class TelegramNotifier:
             logger.error(f"Error getting learning metrics: {e}")
             metrics = {}
 
-        mults = metrics.get("strategy_multipliers", {})
-        scalp = mults.get("scalping", 1.0)
-        day = mults.get("day_trading", 1.0)
-        swing = mults.get("swing_trading", 1.0)
-
-        weights = metrics.get("adaptive_weights", {})
-        tech = weights.get("technical", 40.0)
-        ai = weights.get("ai_prediction", 25.0)
-        sent = weights.get("sentiment", 20.0)
-        reg = weights.get("regime", 15.0)
-
-        memorized_count = metrics.get("active_mistakes_memorized", 0)
-        recent_lessons = metrics.get("recent_lessons", [])
-
-        msg = (
-            f"🎓 <b>AUTONOMOUS SELF-LEARNING & ADAPTATION</b>\n"
-            f"{'━' * 28}\n\n"
-            f"<b>Adaptive Strategy Multipliers:</b>\n"
-            f"  • <b>Scalping:</b> <code>{scalp:.2f}x</code> {'(✅ Conviction Boost)' if scalp > 1.0 else ('(⚠️ Cautious Sizing)' if scalp < 1.0 else '')}\n"
-            f"  • <b>Day Trading:</b> <code>{day:.2f}x</code> {'(✅ Conviction Boost)' if day > 1.0 else ('(⚠️ Cautious Sizing)' if day < 1.0 else '')}\n"
-            f"  • <b>Swing:</b> <code>{swing:.2f}x</code>\n\n"
-            f"<b>Dynamic Confluence Distribution:</b>\n"
-            f"  • 📊 Technical: <code>{tech:.1f}%</code>\n"
-            f"  • 🤖 AI Model: <code>{ai:.1f}%</code>\n"
-            f"  • 📰 News Sentiment: <code>{sent:.1f}%</code>\n"
-            f"  • 🧠 Market Regime: <code>{reg:.1f}%</code>\n\n"
-            f"<b>Mistake Memory Guard:</b>\n"
-            f"  • <b>Active Guarded Traps:</b> <code>{memorized_count}</code>\n"
-        )
-
-        if recent_lessons:
-            latest = recent_lessons[0]
-            cat = latest.get("category", "LESSON")
-            rule = latest.get("rule", latest.get("summary", "Keep risk contained."))
-            msg += f"  • <b>Latest Learned Rule ({cat}):</b>\n    <i>\"{rule}\"</i>\n"
-        else:
-            msg += "  • <i>Mistake Memory Guard active — monitoring all trade closes.</i>\n"
+        msg = self.format_learning_message(metrics)
 
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("🔄 Refresh Learning", callback_data="cb_learning")],
@@ -941,79 +958,82 @@ class TelegramNotifier:
             curr_price = tick.get("bid", 0.0) if tick else 0.0
 
             from analysis.technical import TechnicalAnalyzer
-            from strategies.scalping import ScalpingStrategy
-            from strategies.day_trading import DayTradingStrategy
             from strategies.regime_detector import RegimeDetector
+            from strategies.scalping import ScalpingStrategy
+            from strategies.trend_pullback import TrendPullbackStrategy
 
             ta = TechnicalAnalyzer()
             rd = RegimeDetector()
+            now_utc = datetime.now(timezone.utc)
+
+            def _closed(tf: str, count: int = 500):
+                df = mt5_obj.get_rates(timeframe=tf, count=count, auto_reconnect=False)
+                return df.iloc[:-1].copy() if df is not None and len(df) > 2 else None
+
+            frames = {tf: _closed(tf) for tf in ("M15", "H1", "H4", "D1")}
+
             scalper = ScalpingStrategy()
-            day_trader = DayTradingStrategy()
+            scalper.enabled = True
+            scalper.now_utc = now_utc
+            scalper.context = {"D1": frames["D1"]}
+            trend = TrendPullbackStrategy()
+            trend.enabled = True
+            trend.now_utc = now_utc
 
-            df_m5 = mt5_obj.get_rates(timeframe="M5", count=100, auto_reconnect=False)
-            df_h1 = mt5_obj.get_rates(timeframe="H1", count=100, auto_reconnect=False)
-
-            m5_sig = None
-            h1_sig = None
-            regime = None
-            if df_m5 is not None and not df_m5.empty:
-                df_m5_ind = ta.add_all_indicators(df_m5.copy())
-                m5_sig = scalper.run(df_m5_ind)
-
-            if df_h1 is not None and not df_h1.empty:
-                df_h1_ind = ta.add_all_indicators(df_h1.copy())
-                h1_sig = day_trader.run(df_h1_ind)
-                regime = rd.analyze(df_h1_ind)
+            scalp_sig = scalper.run(frames["M15"], higher_tf_df=frames["H1"]) if frames["M15"] is not None else None
+            trend_sig = trend.run(frames["H4"], higher_tf_df=frames["D1"]) if frames["H4"] is not None else None
+            regime = rd.analyze(ta.add_all_indicators(frames["H4"].copy())) if frames["H4"] is not None else None
 
             sentiment_score = crud.get_recent_sentiment(hours=24)
             sent_dir = "BULLISH" if sentiment_score > 0.1 else ("BEARISH" if sentiment_score < -0.1 else "NEUTRAL")
+            trading_params = self.settings.trading_params
 
-            def _format_sig(sig):
+            def _format_sig(sig, name):
+                state = "" if (trading_params.get(name, {}) or {}).get("enabled") else " <i>(disabled)</i>"
                 if not sig or not sig.is_actionable:
-                    return "⚪ NEUTRAL / NO SIGNAL"
+                    why = html.escape(sig.reasons[-1]) if sig and sig.reasons else "no data"
+                    return f"⚪ No setup — {why}{state}"
                 dir_emoji = "🟢" if sig.direction.value == "BUY" else "🔴"
-                return f"{dir_emoji} <b>{sig.direction.value}</b> (Score: <b>{sig.score:.0f}/100</b>)"
+                return (f"{dir_emoji} <b>{sig.direction.value}</b> @ <code>{sig.entry_price:.2f}</code> "
+                        f"SL <code>{sig.stop_loss:.2f}</code> TP <code>{sig.take_profit:.2f}</code>{state}")
 
-            m5_text = _format_sig(m5_sig)
-            h1_text = _format_sig(h1_sig)
+            scalp_text = _format_sig(scalp_sig, "scalping")
+            trend_text = _format_sig(trend_sig, "trend_pullback")
 
             reg_text = regime.regime.value if regime else "UNKNOWN"
-            reg_emoji = "📈" if "BULL" in reg_text else ("📉" if "BEAR" in reg_text else "🔄")
+            reg_emoji = "📈" if "UP" in reg_text else ("📉" if "DOWN" in reg_text else "🔄")
 
-            active_reasons = []
-            if m5_sig and m5_sig.is_actionable and m5_sig.reasons:
-                active_reasons = m5_sig.reasons[:3]
-            elif h1_sig and h1_sig.is_actionable and h1_sig.reasons:
-                active_reasons = h1_sig.reasons[:3]
-
+            context_lines = []
+            for sig in (scalp_sig, trend_sig):
+                if sig and sig.reasons:
+                    context_lines.extend(sig.reasons[:2])
             reasons_block = ""
-            if active_reasons:
-                reasons_block = "<b>Key Technical Drivers:</b>\n" + "\n".join(f"  • {html.escape(r)}" for r in active_reasons) + "\n\n"
+            if context_lines:
+                reasons_block = ("<b>Trend context:</b>\n"
+                                 + "\n".join(f"  • {html.escape(r)}" for r in dict.fromkeys(context_lines)) + "\n\n")
 
-            if m5_sig and m5_sig.is_actionable and m5_sig.score >= 65:
-                rec = f"🟢 <b>STRONG {m5_sig.direction.value} SETUP</b> (Scalp M5)"
-            elif h1_sig and h1_sig.is_actionable and h1_sig.score >= 65:
-                rec = f"🟢 <b>STRONG {h1_sig.direction.value} SETUP</b> (Day Trade H1)"
-            elif (m5_sig and m5_sig.is_actionable) or (h1_sig and h1_sig.is_actionable):
-                sig_dir = m5_sig.direction.value if (m5_sig and m5_sig.is_actionable) else h1_sig.direction.value
-                rec = f"🟡 <b>MODERATE {sig_dir}</b> (Building confluence)"
+            actionable = [(n, s_) for n, s_ in (("Scalp M15", scalp_sig), ("Trend H4", trend_sig))
+                          if s_ and s_.is_actionable]
+            if actionable:
+                n, s_ = actionable[0]
+                rec = f"🟢 <b>{s_.direction.value} SETUP</b> ({n}) — the bot acts on it at its next cycle if risk checks pass"
             else:
-                rec = "⚪ <b>WAITING</b> — No high-confluence setup right now"
+                rec = "⚪ <b>WAITING</b> — no rule-based setup on the last closed bar"
 
             msg = (
-                f"🎯 <b>LIVE MARKET SIGNAL & CONFLUENCE</b>\n"
+                f"🎯 <b>LIVE MARKET SIGNALS</b>\n"
                 f"{'━' * 28}\n\n"
                 f"<b>Pair:</b> <code>{self.settings.symbol}</code> | <b>Price:</b> <code>${curr_price:,.2f}</code>\n"
                 f"<b>Profile Mode:</b> <code>{self.settings.active_mode.upper()}</code>\n\n"
-                f"<b>Strategy Signals:</b>\n"
-                f"  • <b>Scalping (M5):</b> {m5_text}\n"
-                f"  • <b>Day Trading (H1):</b> {h1_text}\n\n"
+                f"<b>Strategy Signals (last closed bar):</b>\n"
+                f"  • <b>Scalping (M15):</b> {scalp_text}\n"
+                f"  • <b>Trend Pullback (H4):</b> {trend_text}\n\n"
                 f"<b>Market Environment:</b>\n"
-                f"  • Regime: {reg_emoji} <code>{reg_text}</code>\n"
+                f"  • Regime (H4): {reg_emoji} <code>{reg_text}</code>\n"
                 f"  • News Sentiment: <code>{sentiment_score:+.2f} ({sent_dir})</code>\n\n"
                 f"{reasons_block}"
                 f"<b>Recommendation:</b>\n{rec}\n\n"
-                f"<b>Time:</b> {datetime.now(timezone.utc).strftime('%H:%M:%S UTC')}"
+                f"<b>Time:</b> {now_utc.strftime('%H:%M:%S UTC')}"
             )
 
             keyboard = InlineKeyboardMarkup([
@@ -1115,7 +1135,7 @@ class TelegramNotifier:
             mode_info = self.settings.active_mode_config
             name = mode_info.get("name", target_mode.title())
             desc = mode_info.get("description", "")
-            scalp_conf = mode_info.get("scalping_min_confluence", 50)
+            scalp_risk_mult = float((self.settings.trading_params.get("scalping", {}) or {}).get("risk_multiplier", 1.0) or 1.0)
             day_conf = mode_info.get("day_trading_min_confluence", 55)
             risk_pct = mode_info.get("max_risk_per_trade_pct", 2.5)
             spread = mode_info.get("max_spread_points", 70)
@@ -1126,9 +1146,10 @@ class TelegramNotifier:
                 f"✅ <b>TRADING MODE SWITCHED</b>\n\n"
                 f"<b>Active Mode:</b> <code>{name}</code>\n"
                 f"<i>{desc}</i>\n\n"
-                f"<b>Confluence Thresholds:</b>\n"
-                f"  • Scalping (M5): <code>≥ {scalp_conf} pts</code>\n"
-                f"  • Day Trading (H1): <code>≥ {day_conf} pts</code>\n\n"
+                f"<b>Strategies:</b>\n"
+                f"  • Scalping (M15, rules-based): risk ×{scalp_risk_mult:g} of the mode's per-trade risk\n"
+                f"  • Trend Pullback (H4, rules-based): full per-trade risk\n"
+                f"  • Day Trading confluence (if enabled): <code>≥ {day_conf} pts</code>\n\n"
                 f"<b>Risk Parameters:</b>\n"
                 f"  • Risk Per Trade: <code>{risk_pct}%</code> (Default Lot: <code>{lot}</code>)\n"
                 f"  • Max Concurrent Trades: <code>{max_trades}</code>\n"
@@ -1439,17 +1460,10 @@ class TelegramNotifier:
     def _persist_risk_params(self, key: str, value: float):
         """Persist risk parameter update to config/trading_params.yaml under risk section."""
         try:
-            from config.settings import CONFIG_DIR
-            import yaml
+            from config.settings import CONFIG_DIR, update_yaml_scalar
             params_path = CONFIG_DIR / "trading_params.yaml"
             if params_path.exists():
-                with open(params_path, "r", encoding="utf-8") as f:
-                    data = yaml.safe_load(f) or {}
-                if "risk" not in data:
-                    data["risk"] = {}
-                data["risk"][key] = value
-                with open(params_path, "w", encoding="utf-8") as f:
-                    yaml.safe_dump(data, f, sort_keys=False)
+                update_yaml_scalar(params_path, "risk", key, value)
         except Exception as e:
             logger.error(f"Failed to persist risk params to YAML: {e}")
 

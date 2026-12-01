@@ -132,91 +132,6 @@ def test_drawdown_scaling_full_suspension(mock_mt5, monkeypatch):
 
 # ── 2. Loss-Streak Circuit Breaker Tests ─────────────────────────────────
 
-def test_loss_streak_circuit_breaker():
-    """3 consecutive losses must trigger exponential cooldown."""
-    learner = TradeLearner()
-    learner.reset_adaptive_state()
-
-    # Simulate 3 losses in scalping
-    for ticket in [101, 102, 103]:
-        learner.on_trade_closed({
-            "ticket": ticket,
-            "profit": -75.0,
-            "strategy": "scalping",
-            "direction": "BUY",
-            "regime": "RANGING",
-            "confluence_score": 60.0,
-        })
-
-    assert learner.get_consecutive_losses("scalping") == 3
-    assert learner._cooldown_until["scalping"] is not None
-    assert learner._cooldown_until["scalping"] > datetime.now(timezone.utc)
-
-    # Prospective signal must be vetoed during cooldown
-    approved, reason, penalty = learner.screen_prospective_signal(
-        strategy_name="scalping",
-        direction="BUY",
-        confluence_score=80.0,
-        regime_val="RANGING",
-    )
-    assert approved is False
-    assert "Loss Streak Cooldown" in reason
-
-    # Win resets streak & cooldown
-    learner.on_trade_closed({
-        "ticket": 104,
-        "profit": 150.0,
-        "strategy": "scalping",
-        "direction": "BUY",
-        "regime": "RANGING",
-        "confluence_score": 82.0,
-    })
-    assert learner.get_consecutive_losses("scalping") == 0
-    assert learner._cooldown_until["scalping"] is None
-
-
-# ── 3. Win-Rate Gating Auto-Probation Tests ──────────────────────────────
-
-def test_win_rate_gating_and_auto_probation():
-    """Rolling win rate < 30% suspends strategy, which recovers after 2h timeout."""
-    learner = TradeLearner()
-    learner.reset_adaptive_state()
-
-    # Fill rolling outcomes with 1 WIN and 5 LOSSes (16.7% win rate)
-    for i in range(5):
-        learner._rolling_outcomes["scalping"].append("LOSS")
-    learner._rolling_outcomes["scalping"].append("WIN")
-
-    learner.strategy_multipliers["scalping"] = 0.50
-    learner._evaluate_win_rate_gating("scalping")
-
-    assert learner.is_strategy_suspended("scalping") is True
-
-    # Fast forward time past 2 hours
-    learner._suspended_until["scalping"] = datetime.now(timezone.utc) - timedelta(minutes=5)
-
-    # Strategy should now be unsuspended on timeout check
-    assert learner.is_strategy_suspended("scalping") is False
-
-
-# ── 4. Multi-Timeframe Confirmation Gate Tests ──────────────────────────
-
-def test_multi_tf_gate_scalping():
-    """Scalping on M5 must confirm with H1 trend."""
-    strat = ScalpingStrategy()
-    df_m5 = _generate_ohlcv(250, start_price=2650.0, trend="UP")
-
-    # H1 is strongly BEARISH (closing below EMA50 & EMA200)
-    df_h1_bear = _generate_ohlcv(200, start_price=2750.0, trend="DOWN")
-
-    analysis = strat.analyze(df_m5, higher_tf_df=df_h1_bear)
-    assert analysis["htf_aligned_buy"] is False
-
-    sig = strat.generate_signal(df_m5, analysis)
-    assert sig.direction != SignalDirection.BUY
-    assert any("HTF GATE" in r for r in sig.reasons)
-
-
 def test_multi_tf_gate_day_trading():
     """Day trading on H1 must confirm with H4 trend."""
     strat = DayTradingStrategy()
@@ -285,36 +200,6 @@ def test_confluence_scaled_regime_and_volume():
 
 
 # ── 6. Fuzzy Mistake Memory Matching Tests ──────────────────────────────
-
-def test_fuzzy_mistake_memory_matching():
-    """Trap in STRONG_TREND_DOWN matches prospective signal in MODERATE_TREND_DOWN."""
-    learner = TradeLearner()
-    learner.reset_adaptive_state()
-
-    # Record a mistake in BEARISH regime family
-    learner.mistake_memory.append({
-        "strategy": "day_trading",
-        "direction": "BUY",
-        "regime": "STRONG_TREND_DOWN",
-        "regime_family": "BEARISH",
-        "trap_type": "counter_trend",
-        "rule": "Do not buy into aggressive bear trend",
-    })
-
-    # Screen prospective BUY in MODERATE_TREND_DOWN (same BEARISH family)
-    approved, reason, penalty = learner.screen_prospective_signal(
-        strategy_name="day_trading",
-        direction="BUY",
-        confluence_score=60.0,
-        regime_val="MODERATE_TREND_DOWN",
-    )
-
-    assert approved is False
-    assert "Mistake Guard Veto" in reason
-    assert "counter_trend" in reason
-
-
-# ── 7. Backtester & ML Safety Tests ─────────────────────────────────────
 
 def test_signal_classifier_timestamp_safety():
     """Predict must safely handle DataFrames with Timestamp 'time' without crashing."""

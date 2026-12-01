@@ -183,10 +183,15 @@ def test_trend_pullback_trails_from_first_bar_without_partial():
     assert mt5.modify_position.call_args.kwargs["sl"] == pytest.approx(3585.0)  # 3615 - 3*10, ratcheted up
 
 
-def test_validated_strategy_exempt_from_learner_gating():
+def test_learner_gating_follows_config(monkeypatch):
+    from config.settings import get_settings
     from strategies.decision import learner_gating_enabled
-    assert learner_gating_enabled("trend_pullback") is False
+    # v5.1: the evidence-based learner is safe for validated strategies too
+    assert learner_gating_enabled("trend_pullback") is True
     assert learner_gating_enabled("scalping") is True
+    tp = dict(get_settings().trading_params["trend_pullback"], learner_gating=False)
+    monkeypatch.setitem(get_settings().trading_params, "trend_pullback", tp)
+    assert learner_gating_enabled("trend_pullback") is False
 
 
 # ── Backtest engine ──────────────────────────────────────────────────────

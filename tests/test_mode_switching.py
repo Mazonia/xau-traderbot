@@ -127,30 +127,28 @@ def test_strategy_dynamic_confluence_adaptation():
         day = DayTradingStrategy()
         swing = SwingTradingStrategy()
 
-        # In Safe Mode
+        # The v3 scalper is rule-based: no confluence threshold in any mode
         settings.set_active_mode("safe")
-        assert scalp.min_confluence_score == 65.0
-        assert scalp.min_technical_score == 45.0
+        assert scalp.min_confluence_score == 0.0
         assert day.min_confluence_score == 70.0
         assert day.min_technical_score == 45.0
         assert swing.min_confluence_score == 75.0
         assert swing.min_technical_score == 45.0
 
-        # Set manual override on scalp
-        scalp.min_confluence_score = 92.0
-        assert scalp.min_confluence_score == 92.0
+        # Set manual override on day trading
+        day.min_confluence_score = 92.0
+        assert day.min_confluence_score == 92.0
 
         # Switch to Moderate -> override MUST clear!
         settings.set_active_mode("moderate")
-        assert scalp.min_confluence_score == 50.0, "Scalping override leaked into moderate mode!"
-        assert scalp.min_technical_score == 35.0
-        assert day.min_confluence_score == 55.0
+        assert day.min_confluence_score == 55.0, "Day-trading override leaked into moderate mode!"
+        assert day.min_technical_score == 35.0
         assert swing.min_confluence_score == 60.0
 
         # Switch to Aggressive
         settings.set_active_mode("aggressive")
-        assert scalp.min_confluence_score == 35.0
-        assert scalp.min_technical_score == 25.0
+        assert scalp.min_confluence_score == 0.0
+        assert day.min_technical_score == 25.0
         assert day.min_confluence_score == 40.0
         assert swing.min_confluence_score == 45.0
 
@@ -198,53 +196,3 @@ def test_regime_detector_mode_behavior():
         settings.set_active_mode(original_mode)
 
 
-def test_trade_learner_mistake_guard_adaptation():
-    settings = get_settings()
-    original_mode = settings.active_mode
-
-    try:
-        learner = TradeLearner()
-        # Reset multipliers so the test doesn't depend on accumulated DB state
-        learner.strategy_multipliers = {"scalping": 1.0, "day_trading": 1.0, "swing_trading": 1.0}
-        # Add a mock mistake memory
-        learner.mistake_memory.append({
-            "strategy": "scalping",
-            "direction": "BUY",
-            "regime": "RANGING",
-            "trap_type": "false breakout",
-            "rule": "Avoid buying range top",
-        })
-
-        # Safe mode: base is 65 -> veto threshold is 65 + 8 = 73
-        settings.set_active_mode("safe")
-        approved, reason, penalty = learner.screen_prospective_signal(
-            strategy_name="scalping",
-            direction="BUY",
-            confluence_score=68.0,  # Below 73
-            regime_val="RANGING",
-        )
-        assert approved is False
-        assert "Mistake Guard Veto" in reason
-
-        # Moderate mode: base is 50 -> veto threshold is 50 + 8 = 58
-        settings.set_active_mode("moderate")
-        approved, reason, penalty = learner.screen_prospective_signal(
-            strategy_name="scalping",
-            direction="BUY",
-            confluence_score=68.0,  # Above 58!
-            regime_val="RANGING",
-        )
-        assert approved is True
-
-        # Aggressive mode: base is 35 -> veto threshold is 35 + 8 = 43
-        settings.set_active_mode("aggressive")
-        approved, reason, penalty = learner.screen_prospective_signal(
-            strategy_name="scalping",
-            direction="BUY",
-            confluence_score=45.0,  # Above 43!
-            regime_val="RANGING",
-        )
-        assert approved is True
-
-    finally:
-        settings.set_active_mode(original_mode)

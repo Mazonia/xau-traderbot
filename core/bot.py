@@ -49,7 +49,12 @@ from execution.trailing_stop import TrailingStopManager, strategy_from_comment
 from news.news_fetcher import NewsFetcher
 from news.news_analyzer import NewsAnalyzer
 from strategies.day_trading import DayTradingStrategy
-from strategies.decision import STRATEGY_FRAMES as _STRATEGY_FRAMES, evaluate_strategy, learner_gating_enabled
+from strategies.decision import (
+    STRATEGY_FRAMES as _STRATEGY_FRAMES,
+    context_for,
+    evaluate_strategy,
+    learner_gating_enabled,
+)
 from strategies.regime_detector import RegimeDetector
 from strategies.scalping import ScalpingStrategy
 from strategies.signal_aggregator import SignalAggregator
@@ -339,7 +344,7 @@ class TradingBot:
     def _fetch_frames(self) -> dict:
         frames = {}
         ai_tf = self.signal_classifier.timeframe
-        for tf in dict.fromkeys(["M5", "H1", "H4", "D1", ai_tf]):
+        for tf in dict.fromkeys(["M15", "H1", "H4", "D1", ai_tf]):
             frames[tf] = self.mt5.get_rates(timeframe=tf, count=500)
         return frames
 
@@ -439,15 +444,20 @@ class TradingBot:
         # ── Step 8: Execute ──────────────────────────────────────────────
         if best_signal and best_confluence and best_confluence.should_execute:
             self._attempted_bars[best_signal.strategy] = str(best_signal.metadata.get("_bar_time", ""))
-            result = self.trade_executor.execute_signal(
-                signal=best_signal,
-                confluence_score=best_confluence.total_score,
-                sentiment_score=sentiment.get("score", 0) if sentiment else 0,
-                ai_prediction=ai_info.get("direction", "") if ai_prediction else "N/A",
-                ai_confidence=ai_info.get("confidence", 0),
-                regime=regime.regime.value if regime else "",
-                risk_modifier=regime.position_size_modifier if regime else 1.0,
-            )
+            risk_modifier = self._risk_modifier(best_signal.strategy, regime)
+            result = None
+            if risk_modifier <= 0:
+                logger.warning(f"Entry skipped: {best_signal.strategy} has a zero size multiplier (suspended)")
+            else:
+                result = self.trade_executor.execute_signal(
+                    signal=best_signal,
+                    confluence_score=best_confluence.total_score,
+                    sentiment_score=sentiment.get("score", 0) if sentiment else 0,
+                    ai_prediction=ai_info.get("direction", "") if ai_prediction else "N/A",
+                    ai_confidence=ai_info.get("confidence", 0),
+                    regime=regime.regime.value if regime else "",
+                    risk_modifier=risk_modifier,
+                )
             if result:
                 logger.success(f"🎯 Trade opened: {result}")
                 await self.telegram.send_trade_opened(result)
@@ -538,6 +548,7 @@ class TradingBot:
                 aggregator=self.signal_aggregator, regime_detector=self.regime_detector,
                 session_config=self.settings.session_config, allow_counter=allow_counter,
                 now_utc=now_utc, attention_scorer=self.attention_scorer,
+                context=context_for(strategy_name, closed),
             )
             if decision.reason.startswith("counter-trend"):
                 logger.info(f"🚫 Counter-trend signal vetoed: {strategy_name} — {decision.reason}")
@@ -555,9 +566,10 @@ class TradingBot:
                     confluence_score=confluence.total_score,
                     regime_val=regime_name,
                     sentiment_score=sentiment.get("score", 0) if sentiment else 0.0,
+                    now=now_utc,
                 )
             if not approved:
-                logger.warning(f"🛡️ Signal Vetoed by Mistake Guard: {guard_reason}")
+                logger.warning(f"🛡️ Signal vetoed by the learner: {guard_reason}")
                 self._attempted_bars[strategy_name] = bar_time
                 continue
 
@@ -579,6 +591,15 @@ class TradingBot:
         except Exception as e:
             logger.error(f"Trailing stop manager error: {e}")
 
+        try:
+            is_managed = getattr(self.mt5, "is_managed", None)
+            positions = [p for p in (self.mt5.get_open_positions() or [])
+                         if not callable(is_managed) or is_managed(p)]
+            self.trade_learner.observe_open_positions(positions)
+            await self._enforce_time_exits(positions, datetime.now(timezone.utc))
+        except Exception as e:
+            logger.error(f"Time-exit / excursion tracking error: {e}")
+
         if ai_prediction is not None:
             await self._check_smart_midway_exits(
                 regime=regime,
@@ -596,6 +617,76 @@ class TradingBot:
             )
 
         await self._sync_and_learn()
+
+    def _risk_modifier(self, strategy: str, regime) -> float:
+        """
+        Position-size multiplier for one entry:
+        regime modifier x the strategy's configured ``risk_multiplier`` x the
+        learner's live-vs-backtest size multiplier (when learner gating is on).
+        """
+        mod = float(getattr(regime, "position_size_modifier", 1.0) or 1.0) if regime is not None else 1.0
+        cfg = self.settings.trading_params.get(strategy, {}) or {}
+        try:
+            mod *= float(cfg.get("risk_multiplier", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            pass
+        if learner_gating_enabled(strategy):
+            try:
+                mod *= float(self.trade_learner.get_size_multiplier(strategy))
+            except Exception as e:
+                logger.debug(f"Learner size multiplier unavailable: {e}")
+        return round(max(0.0, mod), 4)
+
+    @staticmethod
+    def _parse_hhmm(raw) -> Optional[tuple]:
+        if raw in (None, "", False):
+            return None
+        try:
+            hh, mm = str(raw).split(":")[:2]
+            return int(hh) % 24, int(mm) % 60
+        except Exception:
+            return None
+
+    def time_exit_reason(self, strategy: str, opened_at: Optional[datetime], now_utc: datetime) -> Optional[str]:
+        """Why a position of ``strategy`` must be closed now (max hold / end-of-day flat), or None."""
+        cfg = self.settings.trading_params.get(strategy, {}) or {}
+        try:
+            max_hold = float(cfg.get("max_hold_minutes", 0) or 0)
+        except (TypeError, ValueError):
+            max_hold = 0.0
+        if max_hold > 0 and opened_at is not None:
+            opened = opened_at if opened_at.tzinfo else opened_at.replace(tzinfo=timezone.utc)
+            held = (now_utc - opened).total_seconds() / 60.0
+            if held >= max_hold:
+                return f"max hold {max_hold:.0f} min reached ({held:.0f} min)"
+        flat = self._parse_hhmm(cfg.get("flatten_after_utc"))
+        if flat is not None and (now_utc.hour, now_utc.minute) >= flat:
+            return f"end-of-day flat ({flat[0]:02d}:{flat[1]:02d} UTC)"
+        return None
+
+    async def _enforce_time_exits(self, positions: list, now_utc: datetime):
+        """Close intraday positions that outlived their strategy's time limits."""
+        for pos in positions:
+            strat = strategy_from_comment(pos.get("comment", ""))
+            cfg = self.settings.trading_params.get(strat, {}) or {}
+            if not cfg.get("max_hold_minutes") and not cfg.get("flatten_after_utc"):
+                continue
+            trade = crud.get_trade_by_ticket(pos["ticket"])
+            opened_at = getattr(trade, "opened_at", None) if trade else None
+            why = self.time_exit_reason(strat, opened_at, now_utc)
+            if not why:
+                continue
+            logger.info(f"⏱️ Time exit #{pos['ticket']} ({strat}): {why}")
+            closed_ok = await asyncio.to_thread(self.trade_executor.close_trade, pos["ticket"], "time_exit")
+            if closed_ok:
+                await self.telegram.send_trade_closed({
+                    "ticket": pos["ticket"],
+                    "direction": pos.get("type", ""),
+                    "profit": float(pos.get("profit", 0.0) or 0.0) + float(pos.get("swap", 0.0) or 0.0),
+                    "entry_price": pos.get("price_open"),
+                    "exit_price": pos.get("price_current"),
+                    "reason": f"Time exit: {why}",
+                })
 
     async def _sync_and_learn(self):
         closed_trades = self.trade_executor.sync_positions()

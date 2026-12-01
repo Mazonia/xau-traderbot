@@ -848,15 +848,27 @@ async function refreshLearning() {
     const data = await fetchJSON('/api/learning');
     if (!data || data.error) return;
 
-    // 1. Update Strategy Multipliers
-    const mults = data.strategy_multipliers || {};
-    const scalp = mults.scalping || 1.0;
-    const day = mults.day_trading || 1.0;
-    const swing = mults.swing_trading || 1.0;
-
-    updateMultChip('mult-scalp', 'SCALP', scalp);
-    updateMultChip('mult-day', 'DAY', day);
-    updateMultChip('mult-swing', 'SWING', swing);
+    // 1. Live edge per strategy (status + size multiplier)
+    const edge = data.edge_health || {};
+    const chips = document.getElementById('multiplier-chips');
+    if (chips) {
+        const labels = { scalping: 'SCALP', trend_pullback: 'TREND', day_trading: 'DAY', swing_trading: 'SWING' };
+        chips.innerHTML = '';
+        Object.entries(edge).forEach(([name, h]) => {
+            const el = document.createElement('span');
+            const mult = Number(h.size_multiplier ?? 1);
+            const detail = h.status === 'LEARNING'
+                ? `${h.trades} trades`
+                : `${Number(h.mean_r).toFixed(2)}R vs ${Number(h.prior_r).toFixed(2)}R`;
+            el.textContent = `${labels[name] || name.toUpperCase()} ×${mult.toFixed(2)} · ${h.status} · ${detail}`;
+            el.title = `${h.trades} live trades, win ${h.win_rate == null ? '-' : (h.win_rate * 100).toFixed(0) + '%'}, `
+                + `total ${Number(h.total_r).toFixed(1)}R, z vs backtest ${Number(h.z_vs_prior).toFixed(1)}`;
+            el.className = 'mult-chip' + (h.status === 'SUSPENDED' || h.status === 'UNDERPERFORMING' ? ' loss'
+                : (mult > 1.0 ? ' profit' : ''));
+            chips.appendChild(el);
+        });
+        if (!chips.children.length) chips.textContent = 'No active strategies';
+    }
 
     // 2. Update Confluence Weights
     const weights = data.adaptive_weights || {};
@@ -873,23 +885,11 @@ async function refreshLearning() {
     setBarWidth('w-reg', reg);
 
     // 3. Update Mistake Memory Guard
-    setText('guard-count', `${data.active_mistakes_memorized || 0} Active Trap(s) Guarded`);
+    const vetoed = data.vetoed_contexts || [];
+    setText('guard-count', `${vetoed.length} context${vetoed.length === 1 ? '' : 's'} vetoed`);
     if (data.recent_lessons && data.recent_lessons.length > 0) {
         const latest = data.recent_lessons[0];
-        setText('guard-latest-rule', `Latest: ${latest.rule || latest.summary}`);
-    }
-}
-
-function updateMultChip(id, label, val) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.textContent = `${label}: ${val.toFixed(2)}x`;
-    if (val > 1.0) {
-        el.className = 'mult-chip profit';
-    } else if (val < 1.0) {
-        el.className = 'mult-chip loss';
-    } else {
-        el.className = 'mult-chip';
+        setText('guard-latest-rule', `Latest: ${latest.summary || ''} ${latest.rule || ''}`.trim());
     }
 }
 

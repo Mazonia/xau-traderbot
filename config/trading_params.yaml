@@ -101,29 +101,32 @@ risk:
   default_lot_size: 0.01
   max_lot_size: 0.05
 scalping:
-  # v5 backtest: no edge after costs (E[R] ~ 0). Set true to re-enable.
-  enabled: false
+  # v3 trend-dip scalper (strategies/scalping.py). Backtest, costs included,
+  # M15 Oct 2024 - Nov 2026: 489 trades, +0.11R/trade, PF 1.29, t = 2.5
+  # (2025 +0.14R, 2026 +0.06R). Intraday only: max 6h hold, flat by 20:00 UTC.
+  enabled: true
+  version: '3'            # bump when the rules change: resets the learner's live record
   timeframes:
-  - M5
-  - M1
-  ema_fast: 30
-  ema_slow: 60
-  ema_trend: 200
-  rsi_period: 14
-  rsi_overbought: 70
-  rsi_oversold: 30
-  rsi_neutral: 50
-  macd_fast: 12
-  macd_slow: 26
-  macd_signal: 9
+  - M15
+  - H1
+  rsi_period: 2
+  rsi_entry_threshold: 10 # BUY when RSI(2) < 10 in an uptrend, SELL when > 90 in a downtrend
+  d1_ema_fast: 50
+  d1_ema_trend: 200
+  h1_ema_fast: 50
+  h1_ema_trend: 200
   atr_period: 14
-  atr_sl_multiplier: 1.5
+  atr_sl_multiplier: 2.5
   risk_reward_ratio: 1.5
-  min_confluence_score: 65
-  active_sessions:
-  - london
-  - new_york
-  - london_ny_overlap
+  entry_start_utc: '07:00'
+  entry_end_utc: '20:00'
+  max_hold_minutes: 360
+  flatten_after_utc: '20:00'
+  risk_multiplier: 0.5    # scalps risk half the mode's per-trade risk (thinner edge, more trades)
+  expected_r: 0.10        # backtest expectancy: the learner's prior
+  expected_win_rate: 0.52 # backtest win rate: calibrates the losing-streak breaker
+  learner_gating: true
+  active_sessions: []
 day_trading:
   # v5 backtest: no edge after costs (E[R] ~ 0). Set true to re-enable.
   enabled: false
@@ -175,6 +178,7 @@ swing_trading:
 trend_pullback:
   # Research-validated core strategy (see strategies/trend_pullback.py).
   # H4 pullback to EMA20 inside a D1 trend; 2 ATR stop; 3 ATR chandelier trail.
+  # Holds for days or weeks by design: the edge is letting winners run.
   enabled: true
   timeframes:
   - H4
@@ -187,7 +191,11 @@ trend_pullback:
   atr_sl_multiplier: 2.0
   safety_tp_r: 10.0
   active_sessions: []
-  learner_gating: false
+  expected_r: 0.30        # backtest expectancy (2005-2026): the learner's prior
+  expected_win_rate: 0.40
+  # The learner only sizes down / suspends on statistically significant live
+  # underperformance, so it is safe to leave on (it needs 30+ live trades).
+  learner_gating: true
 regime:
   adx_period: 14
   adx_trending_threshold: 25
@@ -260,6 +268,11 @@ trailing_stop:
   trail_only_after_breakeven: true
   min_step_atr_fraction: 0.1
   per_strategy:
+    scalping:
+      # Tested as fixed 1.5R target + 2.5 ATR stop: no breakeven, partial or trail.
+      breakeven_trigger_rr: 999
+      partial_close_pct: 0
+      trail_only_after_breakeven: true
     trend_pullback:
       # Let winners run: no breakeven jump / partial at 1.2R, trail from bar one.
       breakeven_trigger_rr: 999
@@ -291,14 +304,13 @@ smart_exit:
   enabled: true
   ai_invalidation_confidence: 0.75
   ai_invalidation_strategies:
-  - scalping
   - day_trading
   pre_event_lock_min_r: 0.3
   pre_event_cut_loss_r: 0.5
   structural_break_atr: 1.2
-  # H1 noise must not cut an H4 trend trade
+  # H1 noise must not cut an H4 trend trade, and the scalper buys/sells
+  # against short-term structure by design.
   structural_exit_strategies:
-  - scalping
   - day_trading
   - swing_trading
   - unknown

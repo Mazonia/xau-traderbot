@@ -10,19 +10,20 @@
 [![Changelog](https://img.shields.io/badge/Changelog-v3.2.0-orange.svg)](CHANGELOG.md)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-An institutional-grade, capital-preserving autonomous AI trading bot designed for **XAUUSD (Gold)** on **MetaTrader 5**. Features a **Multi-Timeframe Confirmation Gate Engine**, **Dynamic Drawdown Scaling & Circuit Breakers**, **Temporal Self-Attention Market Scorer**, **Purged TimeSeriesSplit XGBoost Model**, **LLM Self-Learning & Mistake Memory Guard**, **Rollover Protection Shield**, and a **Real-Time Web Dashboard** with live TradingView position overlays.
+An institutional-grade, capital-preserving autonomous AI trading bot designed for **XAUUSD (Gold)** on **MetaTrader 5**. Features a **Multi-Timeframe Confirmation Gate Engine**, **Dynamic Drawdown Scaling & Circuit Breakers**, **Temporal Self-Attention Market Scorer**, **Purged TimeSeriesSplit XGBoost Model**, **Evidence-Based Self-Learning (live edge vs backtest)**, **Rollover Protection Shield**, and a **Real-Time Web Dashboard** with live TradingView position overlays.
 
 ---
 
 ## 📑 Table of Contents
 
 - [🌟 Key Features & Innovations](#-key-features--innovations)
+  - [⚡ v5.1 Intraday Scalper & Evidence-Based Learning](#-v51-intraday-scalper--evidence-based-learning)
   - [⚡ 1. Execution Pipeline Integrity & Livelock Prevention (v3.2)](#-1-execution-pipeline-integrity--livelock-prevention-v32)
   - [🛡️ 2. Institutional Capital Protection & Resilience Engine (v3.1)](#️-2-institutional-capital-protection--resilience-engine-v31)
   - [🧠 3. Regularized Purged TimeSeriesSplit XGBoost Engine](#-3-regularized-purged-timeseriessplit-xgboost-engine)
   - [🧠 4. Temporal Self-Attention Market Scorer](#-4-temporal-self-attention-market-scorer)
   - [📊 5. Candlestick Physics & Stationarity Engine](#-5-candlestick-physics--stationarity-engine)
-  - [🧠 6. Autonomous Self-Learning & Mistake Memory Guard](#-6-autonomous-self-learning--mistake-memory-guard)
+  - [🧠 6. Evidence-Based Self-Learning](#-6-evidence-based-self-learning)
   - [🛡️ 7. Pending Order Guardian & Smart Midway Exits](#️-7-pending-order-guardian--smart-midway-exits)
   - [📰 8. Multi-Layer News & Sentiment Deduplication](#-8-multi-layer-news--sentiment-deduplication)
   - [📈 9. Interactive Real-Time Web Dashboard](#-9-interactive-real-time-web-dashboard)
@@ -56,13 +57,27 @@ An institutional-grade, capital-preserving autonomous AI trading bot designed fo
 
 ## 🌟 Key Features & Innovations
 
+### ⚡ v5.1 Intraday Scalper & Evidence-Based Learning
+The trend strategy holds positions for days or weeks by design. v5.1 adds a validated **intraday** strategy, so the bot also trades within the day.
+
+- **Trend-dip scalper** ([strategies/scalping.py](strategies/scalping.py)) runs on M15. When the D1 and H1 trends agree, it fades a sharp short-term move against them: it buys when RSI(2) < 10 in an uptrend and sells when RSI(2) > 90 in a downtrend. Entries are taken 07:00–20:00 UTC. The stop is 2.5×ATR and the target 1.5R, with no breakeven or trail.
+- **Never an overnight position**: a scalp is closed after 6 hours at the latest (`max_hold_minutes`) and the bot is flat by 20:00 UTC (`flatten_after_utc`). The live bot and the backtester apply the same time-stop.
+- **Backtest** (live decision path, $0.30 spread + slippage, Oct 2024 – Nov 2026): 489 trades, 52% winners, **+0.11R/trade**, PF 1.29, t = 2.5, max drawdown −12R, about 4–5 trades a week.
+- **Caveat**: the edge is thinner recently: 2025 +0.14R, 2026 +0.06R. The same rules on M5 were roughly flat. Scalps therefore risk **half** the mode's per-trade risk (`scalping.risk_multiplier: 0.5`), and the learner sizes them down or suspends them if live results fall significantly below +0.10R.
+- **Evidence-based learner** (see [section 6](#-6-evidence-based-self-learning)) replaces the old heuristic penalties: it compares each strategy's live R record against its backtest and acts only on statistically significant differences.
+- **Fixes**:
+  - Partially closed positions now record their full P&L. Only the last exit deal used to be read.
+  - Changing mode or risk settings from Telegram no longer strips the comments from `trading_params.yaml`.
+  - The Telegram signals screen no longer crashes when a strategy has a setup.
+
 ### 📐 v5. Evidence-Driven Trading: Validated Edge, Faithful Backtests, Exposure Caps
 v5 re-built the trading core around what the data supports. The new backtester feeds real MT5 history through the bot's actual decision code.
 
 | Strategy | Backtest (costs incl.) | Expectancy | Status |
 |---|---|---|---|
 | **Trend Pullback** (H4 entry, D1 trend, 3×ATR trail) | 2005–2026, 529 trades | **+0.30R/trade**, PF 1.59, t = 3.6; out-of-sample 2019+: +0.38R | ✅ **enabled** |
-| Scalping (M5) | Mar–Nov 2026, 685 trades | +0.003R | ⛔ disabled (no edge) |
+| **Scalping v3** (M15 RSI(2) dip in D1+H1 trend, 6 h max) | Oct 2024–Nov 2026, 489 trades | **+0.11R/trade**, PF 1.29, t = 2.5; last 30%: +0.06R | ✅ **enabled** (half risk) |
+| Scalping v2 (M5 EMA/MACD/RSI) | Mar–Nov 2026, 685 trades | +0.003R | replaced in v5.1 |
 | Day trading (H1) | 2023–2026 | +0.03R (t = 1.1) with gate opened | ⛔ disabled |
 | Swing (H4) | 2016–2026 | +0.06R (t = 0.8) with gate opened | ⛔ disabled |
 
@@ -130,10 +145,25 @@ Processes 61 normalized features computed on every tick/candle:
 - **Stationarity Transformation**: Z-score normalized log-returns (`log_return_zscore_20`) preventing non-stationary drift.
 - **Volume & Force Metrics**: `volume_intensity` and `effort_result_ratio` to validate institutional liquidity surges.
 
-### 🧠 6. Autonomous Self-Learning & Mistake Memory Guard
-- **Trade Post-Mortem Analysis**: Powered by Google Gemini LLM to analyze every losing trade.
-- **Vector Database Memory**: Stores failure context in local `ChromaDB`.
-- **Fuzzy Regime Family Matching**: Maps mistakes across broader regime families (`BEARISH`, `BULLISH`, `RANGING`, `VOLATILE`) to prevent repeating historic bad entries in similar market states.
+### 🧠 6. Evidence-Based Self-Learning
+The learner ([ai/trade_learner.py](ai/trade_learner.py)) asks one question: *is this strategy performing live the way it did in the backtest?*
+- **Live record in R.** Every closed trade is stored as an R-multiple with its direction, session, regime, holding time and excursions (MFE/MAE), in `data/learner_state.json`. When a strategy's `version` changes in the config, its record starts fresh.
+- **Compared with the backtest.** Each strategy's `expected_r` is the prior. The live recency-weighted mean is turned into a z-score against it:
+
+  | Status | Condition | Effect |
+  |---|---|---|
+  | LEARNING | fewer than 10 live trades | no influence |
+  | HEALTHY | z > −1.5 | position size `clamp(1 + 0.15·z, 0.5, 1.25)` |
+  | UNDERPERFORMING | z ≤ −1.5 | position size `clamp(1 + 0.15·z, 0.5, 1.25)` |
+  | SUSPENDED | 30+ trades and t ≤ −2 | suspended for 7 days |
+  | PROBATION | after a suspension | minimum size until the strategy proves itself |
+- **Context vetoes need evidence.** A direction × session × regime context is blocked only with 20+ trades, a mean below −0.10R and t ≤ −2. A single loss never blocks a setup.
+- **Calibrated streak breaker.** A cooldown starts only after a losing streak that has less than a 1% chance at the strategy's own win rate. That is 7 losses in a row for the scalper and 10 for the trend strategy.
+- **Exit diagnostics.** The learner reports how many losers were +1R in profit first. It is the evidence to backtest an exit change against; exit rules are never auto-tuned on a handful of trades.
+- **Confluence weights** (day/swing only) move when trades where the AI or the news agreed have a measurably different R from trades where they did not.
+- See it with `/learning` in Telegram or on the dashboard.
+
+Federated sync still shares anonymised lessons, but other accounts' numbers never change this account's sizing or vetoes.
 
 ### 🛡️ 7. Pending Order Guardian & Smart Midway Exits
 - **Limit/Stop Order Guardian**: Continuously evaluates pending orders against shifted technical indicators or high-impact news, autonomously canceling obsolete limit orders.
@@ -177,7 +207,7 @@ flowchart TD
     end
 
     subgraph Execution & Memory Safety
-        Aggregator --> MistakeGuard[ChromaDB Mistake Memory Guard]
+        Aggregator --> MistakeGuard[Evidence-Based Learner Guard]
         MistakeGuard -->|Approved Signal| OrderExecutor[MT5 Trade Executor]
         OrderExecutor -->|Open Trades / Pending Orders| OrderGuardian[Pending Guardian & Smart Exits]
         OrderGuardian -->|Cancel / Close| MT5
@@ -407,6 +437,7 @@ python scripts/export_history.py
 
 # 2. Backtest (all strategies, or pick some; --set overrides config in memory only)
 python scripts/backtest.py
+python scripts/backtest.py --strategies scalping --spread 0.20
 python scripts/backtest.py --strategies trend_pullback --mode safe
 python scripts/backtest.py --strategies trend_pullback --set trend_pullback.atr_sl_multiplier=2.5
 ```

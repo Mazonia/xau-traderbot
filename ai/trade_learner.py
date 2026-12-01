@@ -1,31 +1,76 @@
 """
-Continuous Self-Learning & Mistake Adaptation Engine (v2 — Oct 2026)
+Evidence-Based Self-Learning Engine (v4 — Dec 2026)
 
-Equips the XAUUSD AI Trading Bot with:
-1. Post-Trade Performance Attribution & Mistake Diagnostics.
-2. Online Reinforcement Learning (Multi-Armed Bandit / ExpGrad) for Strategy & Confluence Weights.
-3. Mistake Memory Guard: An active screening layer preventing repeating known losing setups.
-4. Continuous Knowledge Persistence across restarts.
-5. Loss Streak Circuit Breaker with exponential cooldowns.
-6. Fuzzy Mistake Memory Matching across similar regime/trap types.
-7. Rolling Win-Rate Gating — suspends strategies with < 30% win rate.
+Why v4
+------
+The v2/v3 learner could not tell an edge from bad luck:
+
+* every loss cut a strategy's multiplier by 22% while a win added ~3% x R, so
+  any strategy with a normal win rate drifted to the floor whatever its edge
+  (a 40%-win / 1.5R strategy lost ~13% per trade on average);
+* one losing trade put its strategy/direction/regime into "mistake memory" and
+  vetoed the next similar setup — for a trend strategy that is nearly every
+  setup, which is why v5 had to switch the learner off for ``trend_pullback``;
+* a < 30% rolling win rate over 10 trades suspended strategies whose normal
+  win rate is 35–40%;
+* the "lessons" were canned text picked by an if-chain, not diagnoses.
+
+What v4 does instead
+--------------------
+1. **Live edge tracking in R.** Every closed trade is recorded per strategy as an
+   R-multiple (net P&L / initial risk), with its direction, session, regime,
+   holding time and excursions. The record resets when a strategy's ``version``
+   changes, so a redesigned strategy is never judged on its predecessor's trades.
+2. **Compare against the backtest, not against zero.** Each strategy has a
+   prior (``expected_r`` from its backtest). Live performance is summarised as a
+   recency-weighted mean and a z-score vs that prior:
+       LEARNING          < 10 trades — no influence at all
+       HEALTHY           z > -1.5
+       UNDERPERFORMING   z <= -1.5 — size reduced in proportion to z
+       BROKEN            30+ trades and live mean significantly < 0 (t <= -2):
+                         new entries suspended for ``suspend_days``, then a
+                         probation period at minimum size.
+   Position size multiplier = clamp(1 + 0.15·z, 0.5, 1.25): a gentle, symmetric
+   response that can never be driven to the floor by a normal losing streak.
+3. **Context vetoes need evidence.** A context bucket (direction x session x
+   regime family) is vetoed only when it has 20+ trades, a shrunk mean below
+   -0.10R and t <= -2. No more single-loss vetoes.
+4. **Streak breaker calibrated to the win rate.** A cooldown is triggered only by
+   a losing streak with < 1% probability at the strategy's own win rate (7 in a
+   row at 50%, 11 at 35%), not by every 3 losses.
+5. **Exit diagnostics (MFE/MAE).** Open positions are observed every cycle; the
+   maximum favourable / adverse excursion (in R) is stored with each trade, so
+   the learner can report e.g. "38% of losers were +1R in profit first" — the
+   evidence needed before changing breakeven/trailing rules. It reports, it
+   does not auto-tune exits (that would curve-fit on a handful of trades).
+6. **Confluence weights from agreement statistics.** The AI and sentiment weights
+   move only when trades where that component agreed have a measurably
+   different mean R from trades where it did not (shrunk, bounded ±40%).
+
+The public API is unchanged (``on_trade_closed``, ``screen_prospective_signal``,
+``is_strategy_suspended``, ``get_learning_metrics``, ...), plus
+``get_size_multiplier`` and ``observe_open_positions``.
 """
 
+from __future__ import annotations
+
 import json
-import asyncio
-from collections import deque
-from datetime import datetime, timezone, timedelta
-from typing import Optional, Any
+import math
+import os
+from datetime import datetime, timedelta, timezone
+from typing import Any, Optional
+
 from loguru import logger
 
-from database import crud
-from database.models import TradeLesson, AdaptiveWeight
-from config.settings import get_settings
 from ai.federated_sync import FederatedSync
+from config.settings import DATA_DIR, get_settings
+from core.state_store import StateStore
+from database import crud
 
+KNOWN_STRATEGIES = ("scalping", "day_trading", "swing_trading", "trend_pullback")
 
-# ── Fuzzy Regime Similarity Map ──────────────────────────────────────────
-# Regimes that are "directionally similar" for mistake matching purposes.
+BASE_COMPONENT_WEIGHTS = {"technical": 40.0, "ai_prediction": 25.0, "sentiment": 20.0, "regime": 15.0}
+
 _REGIME_FAMILY = {
     "STRONG_TREND_UP": "TREND_UP",
     "MODERATE_TREND_UP": "TREND_UP",
@@ -37,12 +82,33 @@ _REGIME_FAMILY = {
     "NEWS_EVENT": "NEWS_EVENT",
 }
 
+DEFAULT_LEARNING = {
+    "prior_strength_trades": 20,     # how many trades the backtest prior is worth
+    "half_life_trades": 60,          # recency weighting of the live record
+    "ledger_max_trades": 300,
+    "min_trades_to_act": 10,
+    "size_sensitivity": 0.15,        # size = 1 + sensitivity * z
+    "min_size_multiplier": 0.5,
+    "max_size_multiplier": 1.25,
+    "underperform_z": -1.5,
+    "broken_min_trades": 30,
+    "broken_t_stat": -2.0,
+    "suspend_days": 7,
+    "probation_min_trades": 10,
+    "bucket_min_trades": 20,
+    "bucket_max_mean_r": -0.10,
+    "bucket_t_stat": -2.0,
+    "streak_probability": 0.01,
+    "streak_cooldown_minutes": 120,
+    "default_win_rate": 0.45,
+}
+
 
 def _regime_family(regime: str) -> str:
-    """Map a specific regime to its directional family for fuzzy matching."""
+    """Map a specific regime to its directional family."""
     if not regime:
         return "NEUTRAL"
-    r = regime.upper().strip()
+    r = str(regime).upper().strip()
     if r in _REGIME_FAMILY:
         return _REGIME_FAMILY[r]
     if "DOWN" in r or "BEAR" in r:
@@ -52,348 +118,362 @@ def _regime_family(regime: str) -> str:
     return r
 
 
+def session_of(ts: Optional[datetime]) -> str:
+    """Coarse UTC session label used for context buckets."""
+    if ts is None:
+        return "unknown"
+    h = ts.astimezone(timezone.utc).hour if ts.tzinfo else ts.hour
+    if h < 7:
+        return "asian"
+    if h < 13:
+        return "london"
+    if h < 20:
+        return "new_york"
+    return "late"
+
+
+def _as_utc(value: Any) -> Optional[datetime]:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def _direction_agrees(direction: str, signal: str) -> Optional[bool]:
+    s = str(signal or "").upper()
+    if s in ("BUY", "BULLISH", "BULL"):
+        return direction == "BUY"
+    if s in ("SELL", "BEARISH", "BEAR"):
+        return direction == "SELL"
+    return None  # HOLD / N/A / unknown: no opinion
+
+
+def edge_stats(rs: list[float], prior: float, half_life: float, prior_strength: float) -> dict:
+    """Recency-weighted live statistics of an R series vs a prior expectancy."""
+    n = len(rs)
+    if n == 0:
+        return {"n": 0, "mean_r": 0.0, "weighted_mean_r": 0.0, "posterior_r": prior, "sd_r": 0.0,
+                "t_stat": 0.0, "z_vs_prior": 0.0, "win_rate": None, "total_r": 0.0}
+    w = [0.5 ** ((n - 1 - i) / half_life) for i in range(n)] if half_life > 0 else [1.0] * n
+    sw = sum(w)
+    n_eff = sw * sw / sum(x * x for x in w)
+    wmean = sum(wi * r for wi, r in zip(w, rs)) / sw
+    mean = sum(rs) / n
+    sd = math.sqrt(sum((r - mean) ** 2 for r in rs) / (n - 1)) if n > 1 else 0.0
+    # Floor the dispersion: a few identical results must not look "certain".
+    sd_floor = max(sd, 0.8)
+    se = sd_floor / math.sqrt(n)
+    se_w = sd_floor / math.sqrt(max(n_eff, 1.0))
+    posterior = (n_eff * wmean + prior_strength * prior) / (n_eff + prior_strength)
+    return {
+        "n": n,
+        "mean_r": round(mean, 4),
+        "weighted_mean_r": round(wmean, 4),
+        "posterior_r": round(posterior, 4),
+        "sd_r": round(sd, 4),
+        "t_stat": round(mean / se, 3) if se > 0 else 0.0,
+        "z_vs_prior": round((wmean - prior) / se_w, 3) if se_w > 0 else 0.0,
+        "win_rate": round(sum(1 for r in rs if r > 0) / n, 4),
+        "total_r": round(sum(rs), 3),
+    }
+
+
 class TradeLearner:
-    """
-    Autonomous trade learning and adaptive optimization engine.
-    Continuously monitors closed trades, diagnoses errors, adjusts weights,
-    and maintains an active memory guard against market traps.
-    """
+    """Evidence-based adaptation: live R record vs backtest prior, per strategy."""
 
-    def __init__(self):
+    def __init__(self, state: Optional[StateStore] = None, federated: Optional[FederatedSync] = None):
         self.settings = get_settings()
+        if state is None:
+            path = os.getenv("LEARNER_STATE_FILE") or str(DATA_DIR / "learner_state.json")
+            state = StateStore(path)
+        self._state = state
+        self.federated_sync = federated if federated is not None else FederatedSync(self.settings)
 
-        # Confluence component baseline weights (sums to 100)
-        self.component_weights: dict[str, float] = {
-            "technical": 40.0,
-            "ai_prediction": 25.0,
-            "sentiment": 20.0,
-            "regime": 15.0,
-        }
+        # Public, read-mostly views (kept as plain attributes for API compatibility)
+        self.component_weights: dict[str, float] = dict(BASE_COMPONENT_WEIGHTS)
+        self.strategy_multipliers: dict[str, float] = {s: 1.0 for s in KNOWN_STRATEGIES}
+        self.mistake_memory: list[dict] = []   # currently vetoed context buckets
+        self._consecutive_losses: dict[str, int] = {s: 0 for s in KNOWN_STRATEGIES}
+        self._cooldown_until: dict[str, Optional[datetime]] = {s: None for s in KNOWN_STRATEGIES}
 
-        # Strategy performance multipliers (bounded between 0.30 and 1.60)
-        self.strategy_multipliers: dict[str, float] = {
-            "scalping": 1.0,
-            "day_trading": 1.0,
-            "swing_trading": 1.0,
-        }
-
-        # Rolling active mistake memory signatures
-        self.mistake_memory: list[dict] = []
-
-        # ── Loss Streak Circuit Breaker ──────────────────────────────────
-        # Tracks consecutive losses per strategy for exponential cooldown
-        self._consecutive_losses: dict[str, int] = {
-            "scalping": 0,
-            "day_trading": 0,
-            "swing_trading": 0,
-        }
-        # Cooldown expiry timestamps per strategy (UTC)
-        self._cooldown_until: dict[str, Optional[datetime]] = {
-            "scalping": None,
-            "day_trading": None,
-            "swing_trading": None,
-        }
-        # Base cooldown escalation: 15min → 30min → 60min → 120min (session pause)
-        self._cooldown_escalation_minutes = [15, 30, 60, 120]
-
-        # ── Rolling Win-Rate Gating ──────────────────────────────────────
-        # Last N trade outcomes per strategy for win-rate tracking
-        self._rolling_outcomes: dict[str, deque] = {
-            "scalping": deque(maxlen=10),
-            "day_trading": deque(maxlen=10),
-            "swing_trading": deque(maxlen=10),
-        }
-        self._strategy_suspended: dict[str, bool] = {
-            "scalping": False,
-            "day_trading": False,
-            "swing_trading": False,
-        }
-        self._suspended_until: dict[str, Optional[datetime]] = {
-            "scalping": None,
-            "day_trading": None,
-            "swing_trading": None,
-        }
-
-        # Multi-Tenant Federated Learning Coordinator
-        self.federated_sync = FederatedSync(self.settings)
-
-        # Load persisted adaptive state from database
         self._load_persisted_state()
 
-    def _load_persisted_state(self):
-        """Load saved adaptive weights and mistake history from database."""
+    # ── Config & persistence ─────────────────────────────────────────────
+
+    @property
+    def params(self) -> dict:
+        p = dict(DEFAULT_LEARNING)
+        p.update(self.settings.trading_params.get("learning", {}) or {})
+        return p
+
+    def _strategy_cfg(self, strategy: str) -> dict:
+        return dict(self.settings.trading_params.get(strategy, {}) or {})
+
+    def prior_r(self, strategy: str) -> float:
         try:
-            persisted = crud.get_all_adaptive_weights()
-            for comp, data in persisted.items():
-                if comp in self.component_weights:
-                    self.component_weights[comp] = float(data.get("weight", self.component_weights[comp]))
-                elif comp.startswith("strat_"):
-                    s_name = comp.replace("strat_", "").split("|")[0].strip()
-                    if s_name in self.strategy_multipliers:
-                        val = float(data.get("multiplier", 1.0))
-                        # If multiplier was severely degraded and no recent trades in 24h, rehabilitate
-                        self.strategy_multipliers[s_name] = max(0.65, val)
+            return float(self._strategy_cfg(strategy).get("expected_r", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
 
-            # Load recent mistake lessons into memory guard
-            lessons = crud.get_recent_lessons(limit=25)
-            for l in lessons:
-                if l.outcome == "LOSS" and l.mistake_signature:
-                    try:
-                        sig = json.loads(l.mistake_signature)
-                        sig["lesson_id"] = l.id
-                        sig["rule"] = l.defensive_rule
-                        sig["created_at"] = l.created_at
-                        self.mistake_memory.append(sig)
-                    except Exception:
-                        pass
+    def _version(self, strategy: str) -> str:
+        return str(self._strategy_cfg(strategy).get("version", "1"))
 
-            # Rebuild rolling outcomes from recent lessons (last 24 hours only) to restore active win-rate state
-            all_recent = crud.get_recent_lessons(limit=50)
-            now_utc = datetime.now(timezone.utc)
-            cutoff_24h = now_utc - timedelta(hours=24)
-            for l in reversed(all_recent):  # oldest first so deque keeps most recent
-                strat = l.strategy if hasattr(l, "strategy") else ""
-                created = l.created_at
-                if created is not None:
-                    c_dt = created.replace(tzinfo=timezone.utc) if created.tzinfo is None else created
-                    if c_dt < cutoff_24h:
-                        continue
-                if strat in self._rolling_outcomes:
-                    self._rolling_outcomes[strat].append(l.outcome)
+    def _ledger(self, strategy: Optional[str] = None):
+        led = self._state.get("ledger", {}) or {}
+        return list(led.get(strategy, []) or []) if strategy else dict(led)
 
-            # Evaluate suspension state on startup
-            for strat in self._rolling_outcomes:
-                self._evaluate_win_rate_gating(strat)
+    def _save_ledger(self, strategy: str, entries: list[dict]):
+        led = self._ledger()
+        led[strategy] = entries[-int(self.params["ledger_max_trades"]):]
+        self._state.set("ledger", led)
 
-            # Sync initial global weights and network mistake memories
-            try:
-                self.sync_federated_state()
-            except Exception as e:
-                logger.debug(f"Initial federated sync note: {e}")
+    def _strategies(self) -> list[str]:
+        names = list(KNOWN_STRATEGIES)
+        for s in self._ledger():
+            if s not in names:
+                names.append(s)
+        return names
 
+    def _load_persisted_state(self):
+        """Restore the live record; reset any strategy whose rules version changed."""
+        try:
+            versions = dict(self._state.get("versions", {}) or {})
+            led = self._ledger()
+            changed = False
+            for s in KNOWN_STRATEGIES:
+                v = self._version(s)
+                if versions.get(s) != v:
+                    if led.get(s):
+                        logger.info(f"🧠 Learner: {s} rules changed (v{versions.get(s)} → v{v}) — "
+                                    f"starting a fresh live record ({len(led[s])} old trades archived)")
+                        archive = dict(self._state.get("archive", {}) or {})
+                        archive[f"{s}@v{versions.get(s)}"] = led[s][-100:]
+                        self._state.set("archive", archive)
+                    led[s] = []
+                    versions[s] = v
+                    self._clear_strategy_flags(s)
+                    changed = True
+            if changed:
+                self._state.update({"ledger": led, "versions": versions})
+
+            streaks = self._state.get("consecutive_losses", {}) or {}
+            for s, v in streaks.items():
+                self._consecutive_losses[s] = int(v)
+            for s, raw in (self._state.get("cooldown_until", {}) or {}).items():
+                self._cooldown_until[s] = _as_utc(raw)
+            self._refresh_views()
             logger.info(
-                f"🧠 Self-Learning Engine v3 initialized | Adaptive Multipliers: {self.strategy_multipliers} "
-                f"| Active Mistake Memories: {len(self.mistake_memory)} "
-                f"| Suspended Strategies: {[s for s, v in self._strategy_suspended.items() if v]}"
+                f"🧠 Evidence-based learner v4 ready | live trades: "
+                f"{ {s: len(v) for s, v in self._ledger().items() if v} } | size multipliers: {self.strategy_multipliers}"
             )
         except Exception as e:
-            logger.warning(f"Could not load persisted learning state (using defaults): {e}")
+            logger.warning(f"Could not load learner state (starting fresh): {e}")
 
-    # ── Risk Normalization & Multi-Tenant Sizing ──────────────────────────
+    def _clear_strategy_flags(self, strategy: str):
+        for key in ("suspended_until", "probation_start", "cooldown_until", "consecutive_losses"):
+            d = dict(self._state.get(key, {}) or {})
+            if strategy in d:
+                d.pop(strategy)
+                self._state.set(key, d)
+        self._consecutive_losses[strategy] = 0
+        self._cooldown_until[strategy] = None
+
+    # ── Risk normalisation (also used by federated telemetry) ────────────
 
     def _calculate_normalized_risk(self, trade_data: dict) -> dict:
-        """
-        Compute risk-normalized metrics (R-Multiple, Account Risk %, Sizing Sanity).
-        Prevents reckless gamblers (huge lots on micro accounts) from corrupting the learning model.
-        """
-        profit = float(trade_data.get("profit", 0.0))
-        swap = float(trade_data.get("swap", 0.0))
-        commission = float(trade_data.get("commission", 0.0))
+        """R-multiple, account risk % and a sizing sanity tier for one closed trade."""
+        profit = float(trade_data.get("profit", 0.0) or 0.0)
+        swap = float(trade_data.get("swap", 0.0) or 0.0)
+        commission = float(trade_data.get("commission", 0.0) or 0.0)
         net_pnl = profit + swap + commission
 
         volume = float(trade_data.get("volume", 0.01) or 0.01)
         entry_price = float(trade_data.get("entry_price", 0.0) or 0.0)
         stop_loss = float(trade_data.get("stop_loss", 0.0) or 0.0)
-        balance = float(trade_data.get("balance", 0.0) or 1000.0)
-        balance = max(10.0, balance)
+        balance = max(10.0, float(trade_data.get("balance", 0.0) or 1000.0))
+        contract = float(trade_data.get("contract_size", 100.0) or 100.0)
 
-        # Initial dollar risk calculation
-        # For XAUUSD: 1 lot = 100 oz. sl_distance * 100 * volume
         if stop_loss > 0 and entry_price > 0 and abs(entry_price - stop_loss) > 0.01:
-            sl_distance = abs(entry_price - stop_loss)
-            initial_risk_dollars = max(1.0, sl_distance * 100.0 * volume)
+            initial_risk_dollars = max(1.0, abs(entry_price - stop_loss) * contract * volume)
         else:
-            # Fallback based on default 2.0% risk if SL was not explicitly specified
-            initial_risk_dollars = max(1.0, balance * 0.02)
+            initial_risk_dollars = max(1.0, balance * 0.01)
 
-        r_multiple = net_pnl / initial_risk_dollars
-        risk_pct = (initial_risk_dollars / balance) * 100.0
-        lot_to_balance_ratio = volume / (balance / 1000.0)  # Lots per $1k equity
-
-        # Classify recklessness tier
-        # Healthy benchmark: <= 0.03 lots / $1k balance (approx 1.5% - 2.5% risk)
+        risk_pct = initial_risk_dollars / balance * 100.0
+        lot_to_balance_ratio = volume / (balance / 1000.0)
         if risk_pct > 8.0 or lot_to_balance_ratio > 0.15:
-            tier = "RECKLESS"
-            sanity_weight = 0.20  # Heavily discount strategy multiplier impact
+            tier, sanity = "RECKLESS", 0.20
         elif risk_pct > 4.0 or lot_to_balance_ratio > 0.08:
-            tier = "AGGRESSIVE"
-            sanity_weight = 0.60
+            tier, sanity = "AGGRESSIVE", 0.60
         elif risk_pct > 2.0:
-            tier = "BALANCED"
-            sanity_weight = 1.00
+            tier, sanity = "BALANCED", 1.00
         else:
-            tier = "CONSERVATIVE"
-            sanity_weight = 1.00
-
+            tier, sanity = "CONSERVATIVE", 1.00
         return {
             "net_pnl": net_pnl,
             "initial_risk_dollars": initial_risk_dollars,
-            "r_multiple": r_multiple,
+            "r_multiple": net_pnl / initial_risk_dollars,
             "risk_pct": risk_pct,
             "lot_to_balance_ratio": lot_to_balance_ratio,
             "recklessness_tier": tier,
-            "sanity_weight": sanity_weight,
+            "sanity_weight": sanity,
         }
 
-    # ── Post-Trade Analysis & Adaptation ──────────────────────────────────
+    # ── Live position observation (MFE / MAE) ────────────────────────────
+
+    def observe_open_positions(self, positions: list[dict]):
+        """Track the best/worst excursion (in R) of every open position. Cheap; call every cycle."""
+        try:
+            exc = dict(self._state.get("excursions", {}) or {})
+            open_keys = set()
+            dirty = False
+            for pos in positions or []:
+                key = str(pos.get("ticket"))
+                open_keys.add(key)
+                entry = float(pos.get("price_open", 0.0) or 0.0)
+                price = float(pos.get("price_current", entry) or entry)
+                sl = float(pos.get("sl", 0.0) or 0.0)
+                is_buy = pos.get("type", "BUY") == "BUY"
+                rec = dict(exc.get(key, {}))
+                if not rec.get("risk"):
+                    on_loss_side = sl and ((sl < entry) if is_buy else (sl > entry))
+                    if not on_loss_side:
+                        continue  # cannot express R without the initial stop
+                    rec = {"risk": abs(entry - sl), "mfe": 0.0, "mae": 0.0,
+                           "first_seen": datetime.now(timezone.utc).isoformat()}
+                    dirty = True
+                move = (price - entry) if is_buy else (entry - price)
+                r_now = move / rec["risk"] if rec["risk"] > 0 else 0.0
+                if r_now > rec.get("mfe", 0.0) + 0.02:
+                    rec["mfe"] = round(r_now, 3)
+                    dirty = True
+                if r_now < rec.get("mae", 0.0) - 0.02:
+                    rec["mae"] = round(r_now, 3)
+                    dirty = True
+                exc[key] = rec
+            # Keep records of just-closed tickets for a day so on_trade_closed can read them
+            cutoff = datetime.now(timezone.utc) - timedelta(days=1)
+            for key in list(exc):
+                if key in open_keys:
+                    continue
+                rec = exc[key]
+                if "closed_seen" not in rec:
+                    rec["closed_seen"] = datetime.now(timezone.utc).isoformat()
+                    dirty = True
+                elif (_as_utc(rec["closed_seen"]) or cutoff) < cutoff:
+                    exc.pop(key)
+                    dirty = True
+            if dirty:
+                self._state.set("excursions", exc)
+        except Exception as e:
+            logger.debug(f"Excursion tracking note: {e}")
+
+    def _pop_excursion(self, ticket) -> dict:
+        exc = dict(self._state.get("excursions", {}) or {})
+        rec = exc.pop(str(ticket), None)
+        if rec is not None:
+            self._state.set("excursions", exc)
+        return rec or {}
+
+    # ── Learning from a closed trade ─────────────────────────────────────
 
     def on_trade_closed(self, trade_data: dict, deal_info: Optional[dict] = None) -> dict:
-        """
-        Main learning trigger called immediately when an MT5 trade is closed.
-        Analyzes outcome with multi-tenant risk normalization, updates weights, and syncs across users.
-        """
+        """Record a closed trade, update the strategy's edge assessment and persist a factual lesson."""
         ticket = trade_data.get("ticket", 0)
-        profit = float(trade_data.get("profit", 0.0))
-        strategy = trade_data.get("strategy", "scalping").lower()
-        order_type = trade_data.get("direction") or trade_data.get("order_type") or "BUY"
-        regime = trade_data.get("regime", "RANGING")
-        confluence = float(trade_data.get("confluence_score", 70.0))
-        sentiment = float(trade_data.get("sentiment_score", 0.0))
+        strategy = str(trade_data.get("strategy") or "unknown").lower().strip()
+        direction = str(trade_data.get("direction") or trade_data.get("order_type") or "BUY").upper()
+        regime = trade_data.get("regime") or "RANGING"
+        confluence = float(trade_data.get("confluence_score", 0.0) or 0.0)
+        sentiment = float(trade_data.get("sentiment_score", 0.0) or 0.0)
 
-        # ── Calculate Multi-Tenant Risk Metrics ──────────────────────────
-        risk_metrics = self._calculate_normalized_risk(trade_data)
-        r_mult = risk_metrics["r_multiple"]
-        net_pnl = risk_metrics["net_pnl"]
-        sanity_wt = risk_metrics["sanity_weight"]
-
-        # Determine outcome using normalized R-Multiple & Net PnL
-        if r_mult >= 0.20 and net_pnl > 0.5:
+        risk = self._calculate_normalized_risk(trade_data)
+        r_mult, net_pnl = risk["r_multiple"], risk["net_pnl"]
+        if r_mult > 0.1:
             outcome = "WIN"
-        elif r_mult <= -0.20 and net_pnl < -0.5:
+        elif r_mult < -0.1:
             outcome = "LOSS"
         else:
             outcome = "SCRATCH"
 
-        # ── Update Rolling Outcomes for Win-Rate Gating ──────────────────
-        if strategy in self._rolling_outcomes:
-            self._rolling_outcomes[strategy].append(outcome)
+        # opened_at is written by the bot in true UTC; MT5 deal times (closed_at)
+        # are broker-server time labelled as UTC (+2/+3h). Closes are detected
+        # within one loop (~30s), so the bot's own clock is the accurate close time.
+        opened = _as_utc(trade_data.get("opened_at"))
+        closed = datetime.now(timezone.utc)
+        hold_min = round((closed - opened).total_seconds() / 60.0, 1) if opened else None
+        exc = self._pop_excursion(ticket)
 
-        # ── 1. Adapt Strategy Multipliers (Sizing Sanity Scaled) ─────────
-        current_strat_mult = self.strategy_multipliers.get(strategy, 1.0)
-        if outcome == "WIN":
-            # Reward successful strategy — scale gain by R-multiple and sanity
-            r_cap = min(2.5, max(0.5, r_mult))
-            gain = 0.03 * sanity_wt * (r_cap / 1.0)
-            new_strat_mult = min(1.60, current_strat_mult * (1.0 + gain))
-            lesson_cat = "WINNING_EXECUTION"
-            summary = (
-                f"Successful {strategy.upper()} {order_type} execution in {regime} market. "
-                f"Captured +{r_mult:.2f}R (+${net_pnl:.2f}) [Sanity: {risk_metrics['recklessness_tier']}]."
-            )
-            defensive_rule = f"Maintain conviction on {strategy.upper()} when {regime} confluence exceeds {confluence:.0f}."
-            sig = {}
-            # Reset consecutive loss counter on win
+        entry = {
+            "ticket": ticket,
+            "t": closed.isoformat(),
+            "r": round(r_mult, 4),
+            "pnl": round(net_pnl, 2),
+            "dir": direction,
+            "session": session_of(opened),
+            "regime": _regime_family(regime),
+            "hold_min": hold_min,
+            "mfe": exc.get("mfe"),
+            "mae": exc.get("mae"),
+            "reason": str(trade_data.get("reason", "") or "")[:40],
+            "ai_agree": _direction_agrees(direction, trade_data.get("ai_prediction", "")),
+            "sent_agree": (None if abs(sentiment) < 0.1 else (sentiment > 0) == (direction == "BUY")),
+            "tier": risk["recklessness_tier"],
+        }
+
+        # Reckless sizing is a sizing problem, not information about the strategy's edge.
+        learnable = risk["recklessness_tier"] != "RECKLESS"
+        if learnable:
+            entries = self._ledger(strategy)
+            entries.append(entry)
+            self._save_ledger(strategy, entries)
+
+        # Calibrated streak breaker
+        if outcome == "LOSS":
+            self._consecutive_losses[strategy] = self._consecutive_losses.get(strategy, 0) + 1
+        elif outcome == "WIN":
             self._consecutive_losses[strategy] = 0
             self._cooldown_until[strategy] = None
-        elif outcome == "LOSS":
-            # Penalize and diagnose mistake — scale penalty by sanity weight
-            # Reckless user overleveraging inflicts only minor penalty on the underlying strategy edge
-            loss_decay = 0.22 * sanity_wt
-            new_strat_mult = max(0.30, current_strat_mult * (1.0 - loss_decay))
-            lesson_cat, summary, defensive_rule, sig = self._diagnose_mistake(
-                trade_data=trade_data,
-                deal_info=deal_info,
-                regime=regime,
-                confluence=confluence,
-                sentiment=sentiment,
-                profit=profit,
-                risk_metrics=risk_metrics,
-            )
-            # Add to rolling active mistake memory
-            sig["strategy"] = strategy
-            sig["order_type"] = order_type
-            sig["regime"] = regime
-            sig["regime_family"] = _regime_family(regime)
-            sig["r_multiple"] = round(r_mult, 2)
-            sig["recklessness_tier"] = risk_metrics["recklessness_tier"]
-            sig["timestamp"] = datetime.now(timezone.utc).isoformat()
-            self.mistake_memory.append(sig)
-            if len(self.mistake_memory) > 40:
-                self.mistake_memory.pop(0)
+        self._check_streak(strategy)
+        self._state.update({
+            "consecutive_losses": dict(self._consecutive_losses),
+            "cooldown_until": {k: v.isoformat() for k, v in self._cooldown_until.items() if v},
+        })
 
-            # ── Loss Streak Circuit Breaker ──────────────────────────────
-            self._consecutive_losses[strategy] = self._consecutive_losses.get(strategy, 0) + 1
-            streak = self._consecutive_losses[strategy]
-            if streak >= 3:
-                cooldown_idx = min(streak - 3, len(self._cooldown_escalation_minutes) - 1)
-                cooldown_mins = self._cooldown_escalation_minutes[cooldown_idx]
-                self._cooldown_until[strategy] = datetime.now(timezone.utc) + timedelta(minutes=cooldown_mins)
-                logger.warning(
-                    f"🚨 LOSS STREAK CIRCUIT BREAKER: {strategy.upper()} has {streak} consecutive losses. "
-                    f"Imposing {cooldown_mins}min cooldown until {self._cooldown_until[strategy].strftime('%H:%M:%S UTC')}"
-                )
-        else:
-            new_strat_mult = current_strat_mult
-            lesson_cat = "BREAKEVEN_EXIT"
-            summary = f"Trade #{ticket} exited near breakeven ({r_mult:+.2f}R, ${net_pnl:+.2f}). Capital protected."
-            defensive_rule = "Continue strict trailing stop and breakeven protection."
-            sig = {}
+        health = self._evaluate_health(strategy)
+        self._update_component_weights()
+        self._refresh_views()
 
-        self.strategy_multipliers[strategy] = round(new_strat_mult, 3)
+        category, summary, action = self._diagnose(strategy, entry, outcome, health, learnable)
 
-        # 2. Adapt Confluence Component Weights
-        self._adapt_confluence_weights(outcome=outcome, trade_data=trade_data)
-
-        # 3. Evaluate Win-Rate Gating
-        if strategy in self._rolling_outcomes:
-            self._evaluate_win_rate_gating(strategy)
-
-        # 4. Persist Lesson to Database
         try:
             crud.save_trade_lesson(
-                ticket=ticket,
-                symbol="XAUUSD",
-                order_type=order_type,
-                strategy=strategy,
-                profit=net_pnl,
-                outcome=outcome,
-                mistake_category=lesson_cat,
-                lesson_summary=summary,
-                defensive_rule=defensive_rule,
-                mistake_signature=json.dumps(sig),
+                ticket=ticket, symbol="XAUUSD", order_type=direction, strategy=strategy,
+                profit=net_pnl, outcome=outcome, mistake_category=category,
+                lesson_summary=summary, defensive_rule=action,
+                mistake_signature=json.dumps({k: entry[k] for k in ("dir", "session", "regime", "r", "mfe", "mae")}),
             )
-
-            # Persist updated weights
             crud.save_or_update_adaptive_weight(
-                component=f"strat_{strategy}",
-                weight=self.strategy_multipliers[strategy],
-                multiplier=self.strategy_multipliers[strategy],
-                win=(outcome == "WIN"),
-                pnl=net_pnl,
+                component=f"strat_{strategy}", weight=self.strategy_multipliers.get(strategy, 1.0),
+                multiplier=self.strategy_multipliers.get(strategy, 1.0), win=(outcome == "WIN"), pnl=net_pnl,
             )
-
             for comp, w in self.component_weights.items():
-                crud.save_or_update_adaptive_weight(
-                    component=comp,
-                    weight=w,
-                    multiplier=1.0,
-                    win=(outcome == "WIN"),
-                    pnl=net_pnl,
-                )
-
+                crud.save_or_update_adaptive_weight(component=comp, weight=w, multiplier=1.0,
+                                                    win=(outcome == "WIN"), pnl=net_pnl)
         except Exception as e:
             logger.error(f"Failed to persist trade lesson #{ticket}: {e}")
 
-        # 5. Broadcast to Federated Learning Network
         try:
             telemetry = self.federated_sync.build_telemetry_payload(
-                ticket=ticket,
-                strategy=strategy,
-                order_type=order_type,
-                profit=net_pnl,
-                outcome=outcome,
-                mistake_category=lesson_cat,
-                lesson_summary=summary,
-                defensive_rule=defensive_rule,
-                mistake_signature=sig,
-                r_multiple=r_mult,
-                risk_pct=risk_metrics["risk_pct"],
-                lot_to_balance_ratio=risk_metrics["lot_to_balance_ratio"],
-                recklessness_tier=risk_metrics["recklessness_tier"],
-                sanity_weight=sanity_wt,
-                confluence_score=confluence,
-                sentiment_score=sentiment,
-                regime=regime,
+                ticket=ticket, strategy=strategy, order_type=direction, profit=net_pnl, outcome=outcome,
+                mistake_category=category, lesson_summary=summary, defensive_rule=action,
+                mistake_signature={"session": entry["session"], "regime": entry["regime"], "direction": direction},
+                r_multiple=r_mult, risk_pct=risk["risk_pct"], lot_to_balance_ratio=risk["lot_to_balance_ratio"],
+                recklessness_tier=risk["recklessness_tier"], sanity_weight=risk["sanity_weight"],
+                confluence_score=confluence, sentiment_score=sentiment, regime=regime,
                 user_mode=str(trade_data.get("user_mode") or self.settings.active_mode),
             )
             self.federated_sync.push_lesson(telemetry)
@@ -401,436 +481,374 @@ class TradeLearner:
             logger.debug(f"Federated learning broadcast note: {e}")
 
         logger.info(
-            f"🎓 Learned from Trade #{ticket} | Outcome: {outcome} ({r_mult:+.2f}R, ${net_pnl:+.2f}) | "
-            f"Tier: {risk_metrics['recklessness_tier']} (Sanity: {sanity_wt:.2f}) | "
-            f"Category: {lesson_cat} | New {strategy} Multiplier: {self.strategy_multipliers[strategy]:.2f}x"
+            f"🎓 Learned from #{ticket} ({strategy}) | {outcome} {r_mult:+.2f}R (${net_pnl:+.2f}) | "
+            f"{health['status']} n={health['n']} E={health['mean_r']:+.2f}R vs prior {health['prior_r']:+.2f}R "
+            f"(z={health['z_vs_prior']:+.1f}) | size ×{self.strategy_multipliers.get(strategy, 1.0):.2f}"
         )
-
         return {
             "ticket": ticket,
             "outcome": outcome,
             "profit": net_pnl,
             "r_multiple": r_mult,
-            "recklessness_tier": risk_metrics["recklessness_tier"],
-            "sanity_weight": sanity_wt,
-            "category": lesson_cat,
+            "recklessness_tier": risk["recklessness_tier"],
+            "sanity_weight": risk["sanity_weight"],
+            "category": category,
             "summary": summary,
-            "defensive_rule": defensive_rule,
-            "strategy_multiplier": self.strategy_multipliers[strategy],
+            "defensive_rule": action,
+            "strategy_multiplier": self.strategy_multipliers.get(strategy, 1.0),
             "component_weights": dict(self.component_weights),
             "consecutive_losses": self._consecutive_losses.get(strategy, 0),
+            "edge_status": health["status"],
         }
 
-    def _diagnose_mistake(
-        self,
-        trade_data: dict,
-        deal_info: Optional[dict],
-        regime: str,
-        confluence: float,
-        sentiment: float,
-        profit: float,
-        risk_metrics: Optional[dict] = None,
-    ) -> tuple[str, str, str, dict]:
-        """Classify why the trade lost and generate defensive learning takeaway."""
-        order_type = trade_data.get("direction") or trade_data.get("order_type") or "BUY"
-        strategy = trade_data.get("strategy", "scalping").lower()
-        ai_pred = trade_data.get("ai_prediction", "")
+    # ── Edge assessment ──────────────────────────────────────────────────
 
-        sig = {
-            "regime": regime,
-            "direction": order_type,
-            "confluence_range": "< 75" if confluence < 75 else ">= 75",
-        }
+    def _evaluate_health(self, strategy: str, now: Optional[datetime] = None) -> dict:
+        """Status + size multiplier for one strategy; applies suspension/probation transitions."""
+        p = self.params
+        now = now or datetime.now(timezone.utc)
+        entries = self._ledger(strategy)
+        rs = [float(e["r"]) for e in entries]
+        prior = self.prior_r(strategy)
+        st = edge_stats(rs, prior, float(p["half_life_trades"]), float(p["prior_strength_trades"]))
+        st["prior_r"] = prior
 
-        # Category 0a: Excessive Leverage / Oversized Lot Blowout
-        if risk_metrics:
-            reckless_tier = risk_metrics.get("recklessness_tier", "NORMAL")
-            risk_pct = risk_metrics.get("risk_pct", 0.0)
-            vol = trade_data.get("volume", 0.01)
-            bal = trade_data.get("balance", 1000.0)
-            if reckless_tier == "RECKLESS" or risk_pct > 8.0:
-                cat = "OVERSIZED_LOT_BLOWOUT"
-                summary = (
-                    f"Outsized capital loss ({risk_pct:.1f}% equity risk) due to excessive position size "
-                    f"({vol} lots on ${bal:.0f} balance). Execution sizing was primary failure cause."
-                )
-                rule = "Cap maximum lot size to <= 0.02 lots per $1,000 balance and enforce strict 2% max risk."
-                sig["trap_type"] = "oversized_lot"
-                return cat, summary, rule, sig
+        suspended = dict(self._state.get("suspended_until", {}) or {})
+        probation = dict(self._state.get("probation_start", {}) or {})
+        until = _as_utc(suspended.get(strategy))
 
-            r_mult = risk_metrics.get("r_multiple", 0.0)
-            if r_mult < -1.4:
-                cat = "SLIPPAGE_SPREAD_EXPANSION"
-                summary = (
-                    f"Trade loss exceeded planned stop distance ({r_mult:.2f}R). "
-                    f"Significant spread blowout or slippage occurred at exit."
-                )
-                rule = "Verify broker spread conditions and avoid trading through rollover or high-impact news."
-                sig["trap_type"] = "spread_slippage"
-                return cat, summary, rule, sig
+        if until and now < until:
+            st.update(status="SUSPENDED", size_multiplier=0.0, suspended_until=until.isoformat())
+            return st
+        if until and now >= until:
+            suspended.pop(strategy, None)
+            probation[strategy] = len(entries)
+            self._state.update({"suspended_until": suspended, "probation_start": probation})
+            logger.info(f"🧪 {strategy}: suspension ended — trading on probation at minimum size")
 
-        # Category 1: Counter-Regime Trap
-        if ("BULL" in regime and order_type == "SELL") or ("BEAR" in regime and order_type == "BUY"):
-            cat = "COUNTER_REGIME_FADE"
-            summary = f"Attempted {order_type} counter-trend execution during active {regime} regime."
-            rule = f"In {regime} markets, prohibit counter-trend {order_type} entries unless confluence exceeds 85."
-            sig["trap_type"] = "counter_trend"
-            return cat, summary, rule, sig
+        # Probation: judged only on the trades since it started
+        if strategy in probation:
+            since = rs[int(probation[strategy]):]
+            if len(since) >= int(p["probation_min_trades"]) and sum(since) / len(since) < 0:
+                return self._suspend(strategy, st, now, f"still losing on probation ({sum(since):+.1f}R over {len(since)} trades)")
+            if len(since) >= 2 * int(p["probation_min_trades"]) and sum(since) > 0:
+                probation.pop(strategy, None)
+                self._state.set("probation_start", probation)
+                logger.info(f"✅ {strategy}: probation passed ({sum(since):+.1f}R over {len(since)} trades)")
+            else:
+                st.update(status="PROBATION", size_multiplier=float(p["min_size_multiplier"]),
+                          probation_trades=len(since))
+                return st
 
-        # Category 2: Borderline Confluence Failure
-        if confluence < 74.0:
-            cat = "LOW_CONFLUENCE_EXECUTION"
-            summary = f"Entered with marginal conviction (Confluence: {confluence:.1f}/100), lacking multi-signal agreement."
-            rule = f"Raise minimum execution threshold for {strategy.upper()} to at least 76.0 in current volatility."
-            sig["trap_type"] = "marginal_confluence"
-            return cat, summary, rule, sig
+        if st["n"] < int(p["min_trades_to_act"]):
+            st.update(status="LEARNING", size_multiplier=1.0)
+            return st
 
-        # Category 3: Adverse AI / Sentiment Divergence
-        if (order_type == "BUY" and sentiment < -0.15) or (order_type == "SELL" and sentiment > 0.15):
-            cat = "MACRO_SENTIMENT_DIVERGENCE"
-            summary = f"Trade placed against prevailing macro news sentiment ({sentiment:+.2f})."
-            rule = "Require macro sentiment alignment or neutral state before firing directional entries."
-            sig["trap_type"] = "sentiment_divergence"
-            return cat, summary, rule, sig
+        # Significantly negative live edge → suspend
+        window = rs[-100:]
+        wst = edge_stats(window, prior, 0, 0)
+        if len(window) >= int(p["broken_min_trades"]) and wst["t_stat"] <= float(p["broken_t_stat"]):
+            return self._suspend(strategy, st, now,
+                                 f"live edge significantly negative ({wst['mean_r']:+.2f}R, t={wst['t_stat']:.1f}, n={len(window)})")
 
-        # Category 4: Loss during high consecutive streak — pattern recognition failure
-        streak = self._consecutive_losses.get(strategy, 0)
-        if streak >= 2:
-            cat = "STREAK_PATTERN_FAILURE"
-            summary = f"Loss #{streak + 1} in a consecutive streak. Market conditions hostile to {strategy.upper()} approach."
-            rule = f"Strategy {strategy.upper()} requires mandatory cooldown and regime re-evaluation after {streak + 1} losses."
-            sig["trap_type"] = "streak_failure"
-            return cat, summary, rule, sig
+        z = st["z_vs_prior"]
+        mult = 1.0 + float(p["size_sensitivity"]) * z
+        mult = max(float(p["min_size_multiplier"]), min(float(p["max_size_multiplier"]), mult))
+        status = "UNDERPERFORMING" if z <= float(p["underperform_z"]) else "HEALTHY"
+        st.update(status=status, size_multiplier=round(mult, 3))
+        return st
 
-        # Category 5: False Breakout / Quick Stop-out
-        cat = "VOLATILITY_EXPANSION_WHIPSAW"
-        summary = f"Gold price action suffered sudden adverse volatility spike triggering stop-loss."
-        rule = "Widen ATR-based stop buffer and verify volume expansion before confirming breakout entries."
-        sig["trap_type"] = "volatility_whipsaw"
-        return cat, summary, rule, sig
+    def _suspend(self, strategy: str, st: dict, now: datetime, why: str) -> dict:
+        days = float(self.params["suspend_days"])
+        until = now + timedelta(days=days)
+        suspended = dict(self._state.get("suspended_until", {}) or {})
+        probation = dict(self._state.get("probation_start", {}) or {})
+        suspended[strategy] = until.isoformat()
+        probation.pop(strategy, None)
+        self._state.update({"suspended_until": suspended, "probation_start": probation})
+        logger.warning(f"⛔ {strategy} SUSPENDED for {days:g} days — {why}")
+        st.update(status="SUSPENDED", size_multiplier=0.0, suspended_until=until.isoformat(), reason=why)
+        return st
 
-    def _adapt_confluence_weights(self, outcome: str, trade_data: dict):
-        """Adapt component weights based on whether their individual signals proved accurate."""
-        # If AI prediction was correct in a winning trade, reward AI weight
-        ai_pred = str(trade_data.get("ai_prediction", "")).upper()
-        direction = str(trade_data.get("direction") or trade_data.get("order_type") or "").upper()
-        sentiment_score = float(trade_data.get("sentiment_score", 0.0))
-
-        ai_agreed = (direction == "BUY" and ai_pred in ("BUY", "BULLISH", "BULL")) or (
-            direction == "SELL" and ai_pred in ("SELL", "BEARISH", "BEAR")
-        )
-
-        if outcome == "WIN":
-            if ai_agreed:
-                self.component_weights["ai_prediction"] = min(35.0, self.component_weights["ai_prediction"] + 0.5)
-            if (direction == "BUY" and sentiment_score > 0.1) or (direction == "SELL" and sentiment_score < -0.1):
-                self.component_weights["sentiment"] = min(30.0, self.component_weights["sentiment"] + 0.5)
-        elif outcome == "LOSS":
-            # AI backed a losing trade — penalize slightly
-            if ai_agreed:
-                self.component_weights["ai_prediction"] = max(15.0, self.component_weights["ai_prediction"] - 0.4)
-            # Increase regime weight during losses to favor stricter regime filtering
-            self.component_weights["regime"] = min(25.0, self.component_weights["regime"] + 0.5)
-            # Technical weight decays slowly too, so regime cannot drift up unopposed
-            self.component_weights["technical"] = max(30.0, self.component_weights["technical"] - 0.2)
-
-        # Normalize weights back to exactly 100%
-        total = sum(self.component_weights.values())
-        if total > 0:
-            for k in self.component_weights:
-                self.component_weights[k] = round((self.component_weights[k] / total) * 100.0, 1)
-
-    def _evaluate_win_rate_gating(self, strategy: str):
-        """Evaluate rolling win rate and suspend/unsuspend strategy."""
-        outcomes = self._rolling_outcomes.get(strategy, deque())
-        if len(outcomes) < 5:
-            # Not enough data to make a judgment
+    def _check_streak(self, strategy: str):
+        """Cooldown only for a losing streak that is improbable at the strategy's own win rate."""
+        p = self.params
+        losses = self._consecutive_losses.get(strategy, 0)
+        if losses < 3:
             return
-
-        wins = sum(1 for o in outcomes if o == "WIN")
-        total = len(outcomes)
-        win_rate = wins / total
-
-        if win_rate < 0.30 and not self._strategy_suspended.get(strategy, False):
-            self._strategy_suspended[strategy] = True
-            # Auto-revalidation cooldown: 2-hour suspension cooldown instead of permanent lock
-            self._suspended_until[strategy] = datetime.now(timezone.utc) + timedelta(hours=2)
+        # Win rate from the record BEFORE this streak (judging the streak by a win
+        # rate that already includes it would keep raising the bar), shrunk
+        # toward the strategy's backtest win rate.
+        rs = [float(e["r"]) for e in self._ledger(strategy)][:-losses]
+        try:
+            base = float(self._strategy_cfg(strategy).get("expected_win_rate", p["default_win_rate"]))
+        except (TypeError, ValueError):
+            base = float(p["default_win_rate"])
+        k = 20.0
+        wins = sum(1 for r in rs if r > 0)
+        win_rate = (wins + k * base) / (len(rs) + k)
+        win_rate = min(0.9, max(0.15, win_rate))
+        threshold = math.ceil(math.log(float(p["streak_probability"])) / math.log(1.0 - win_rate))
+        if losses >= threshold:
+            mins = float(p["streak_cooldown_minutes"]) * (2 ** min(3, losses - threshold))
+            self._cooldown_until[strategy] = datetime.now(timezone.utc) + timedelta(minutes=mins)
             logger.warning(
-                f"⛔ WIN-RATE GATING: {strategy.upper()} suspended for 2h — "
-                f"rolling win rate {win_rate:.0%} ({wins}/{total}) below 30% threshold"
-            )
-        elif win_rate >= 0.40 and self._strategy_suspended.get(strategy, False):
-            self._strategy_suspended[strategy] = False
-            self._suspended_until[strategy] = None
-            logger.info(
-                f"✅ WIN-RATE GATING: {strategy.upper()} reinstated — "
-                f"rolling win rate recovered to {win_rate:.0%} ({wins}/{total})"
+                f"🚨 {strategy}: {losses} losses in a row (< {float(p['streak_probability']):.0%} likely at a "
+                f"{win_rate:.0%} win rate) — {mins:.0f} min cooldown"
             )
 
-    # ── Prospective Signal Screening (Mistake Memory Guard) ───────────────
+    def _bucket_key(self, direction: str, session: str, regime_family: str) -> str:
+        return f"{direction}|{session}|{regime_family}"
+
+    def bucket_stats(self, strategy: str) -> dict[str, dict]:
+        """Live R statistics per context bucket, shrunk toward the strategy's posterior."""
+        p = self.params
+        entries = self._ledger(strategy)
+        if not entries:
+            return {}
+        overall = edge_stats([float(e["r"]) for e in entries], self.prior_r(strategy),
+                             float(p["half_life_trades"]), float(p["prior_strength_trades"]))
+        groups: dict[str, list[float]] = {}
+        for e in entries:
+            groups.setdefault(self._bucket_key(e.get("dir", ""), e.get("session", ""), e.get("regime", "")), []).append(float(e["r"]))
+        out = {}
+        for key, rs in groups.items():
+            st = edge_stats(rs, overall["posterior_r"], 0, 10.0)
+            st["vetoed"] = (len(rs) >= int(p["bucket_min_trades"])
+                            and st["posterior_r"] < float(p["bucket_max_mean_r"])
+                            and st["t_stat"] <= float(p["bucket_t_stat"]))
+            out[key] = st
+        return out
+
+    # ── Confluence component weights ─────────────────────────────────────
+
+    def _update_component_weights(self):
+        """Move AI / sentiment weights only on measurable agreement-vs-disagreement R differences."""
+        entries = [e for led in self._ledger().values() for e in (led or [])]
+        weights = dict(BASE_COMPONENT_WEIGHTS)
+        for comp, flag in (("ai_prediction", "ai_agree"), ("sentiment", "sent_agree")):
+            agree = [float(e["r"]) for e in entries if e.get(flag) is True]
+            disagree = [float(e["r"]) for e in entries if e.get(flag) is False]
+            if len(agree) < 10 or len(disagree) < 10:
+                continue
+            diff = sum(agree) / len(agree) - sum(disagree) / len(disagree)
+            n = min(len(agree), len(disagree))
+            shrunk = diff * n / (n + 20.0)
+            weights[comp] = BASE_COMPONENT_WEIGHTS[comp] * max(0.6, min(1.4, 1.0 + shrunk))
+        total = sum(weights.values())
+        self.component_weights = {k: round(v / total * 100.0, 1) for k, v in weights.items()}
+
+    # ── Views ────────────────────────────────────────────────────────────
+
+    def _refresh_views(self):
+        mults, vetoes = {}, []
+        for s in self._strategies():
+            h = self._evaluate_health(s)
+            mults[s] = float(h["size_multiplier"])
+            for key, st in self.bucket_stats(s).items():
+                if st["vetoed"]:
+                    d, sess, reg = (key.split("|") + ["", "", ""])[:3]
+                    vetoes.append({"strategy": s, "direction": d, "session": sess, "regime_family": reg,
+                                   "n": st["n"], "mean_r": st["mean_r"], "t_stat": st["t_stat"]})
+        self.strategy_multipliers = mults
+        self.mistake_memory = vetoes
+        self._update_component_weights()
+
+    # ── Screening (called before every entry) ────────────────────────────
 
     def screen_prospective_signal(
         self,
         strategy_name: str,
         direction: str,
-        confluence_score: float,
-        regime_val: str,
+        confluence_score: float = 0.0,
+        regime_val: str = "",
         sentiment_score: float = 0.0,
+        now: Optional[datetime] = None,
     ) -> tuple[bool, str, float]:
-        """
-        Actively screen incoming signals against recent mistake memory,
-        loss streak cooldowns, and win-rate gating.
-        Returns:
-            (is_approved: bool, explanation: str, penalty_score: float)
-        """
-        strat = strategy_name.lower()
-        mult = self.strategy_multipliers.get(strat, 1.0)
-        settings = get_settings()
-        strat_params = getattr(settings, f"{strat}_params", {}) or {}
-        base_min_confluence = float(strat_params.get("min_confluence_score", 50.0))
+        """(approved, explanation, penalty). Vetoes only on statistical evidence."""
+        strat = str(strategy_name).lower()
+        now = now or datetime.now(timezone.utc)
 
-        # ── 0. Win-Rate Gating Check ─────────────────────────────────────
-        if self._strategy_suspended.get(strat, False):
-            # Check if 2h probation cooldown expired -> reinstate strategy
-            susp_until = self._suspended_until.get(strat)
-            if susp_until and datetime.now(timezone.utc) >= susp_until:
-                self._strategy_suspended[strat] = False
-                self._suspended_until[strat] = None
-                logger.info(f"Probationary reinstatement for {strat.upper()} after suspension cooldown")
-            elif mult >= 0.8:
-                # If strategy multiplier was explicitly reset/healthy, clear suspension
-                self._strategy_suspended[strat] = False
-                self._suspended_until[strat] = None
-            else:
-                return (
-                    False,
-                    f"⛔ Strategy '{strat.upper()}' is SUSPENDED by win-rate gating (rolling win rate < 30%). "
-                    f"Waiting for recovery cooldown before reinstating.",
-                    20.0,
-                )
+        health = self._evaluate_health(strat, now)
+        if health["status"] == "SUSPENDED":
+            return (False, f"⛔ {strat} suspended until {health.get('suspended_until', '?')[:16]} — "
+                           f"{health.get('reason', 'live edge significantly negative')}", 0.0)
 
-        # ── 1. Loss Streak Circuit Breaker Check ─────────────────────────
-        cooldown_expiry = self._cooldown_until.get(strat)
-        if cooldown_expiry and datetime.now(timezone.utc) < cooldown_expiry:
-            remaining = (cooldown_expiry - datetime.now(timezone.utc)).total_seconds()
-            streak = self._consecutive_losses.get(strat, 0)
-            return (
-                False,
-                f"🚨 Loss Streak Cooldown: {strat.upper()} has {streak} consecutive losses. "
-                f"Cooldown active for {remaining:.0f}s more.",
-                15.0,
-            )
+        cooldown = self._cooldown_until.get(strat)
+        if cooldown and now < cooldown:
+            return (False, f"🚨 {strat}: improbable losing streak ({self._consecutive_losses.get(strat, 0)} in a row) — "
+                           f"cooldown {int((cooldown - now).total_seconds() // 60)} min more", 0.0)
 
-        # ── 2. Strategy heavily penalized check ──────────────────────────
-        # Check time-decay rehabilitation if strategy has been dormant without recent losses (>12h)
-        if mult < 0.8:
-            strat_losses = [m for m in self.mistake_memory if m.get("strategy") == strat and "timestamp" in m]
-            last_ts = None
-            if strat_losses:
-                raw_ts = strat_losses[-1]["timestamp"]
-                try:
-                    last_ts = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
-                except Exception:
-                    pass
-            hours_dormant = 24.0
-            if last_ts:
-                c_ts = last_ts.replace(tzinfo=timezone.utc) if last_ts.tzinfo is None else last_ts
-                hours_dormant = (datetime.now(timezone.utc) - c_ts).total_seconds() / 3600.0
+        key = self._bucket_key(direction.upper(), session_of(now), _regime_family(regime_val))
+        b = self.bucket_stats(strat).get(key)
+        if b and b["vetoed"]:
+            return (False, f"🛡️ {strat} {key}: live record {b['mean_r']:+.2f}R over {b['n']} trades "
+                           f"(t={b['t_stat']:.1f}) — context vetoed on evidence", 0.0)
 
-            if hours_dormant >= 12.0:
-                mult = min(1.0, mult + (1.0 - mult) * 0.5)
-                self.strategy_multipliers[strat] = round(mult, 3)
+        return (True, f"Cleared learner checks ({health['status']}, size ×{health['size_multiplier']:.2f})", 0.0)
 
-        penalty = 0.0
-        if mult < 0.55:
-            penalty = 10.0
-            hurdle = base_min_confluence + penalty
-            if confluence_score < hurdle:
-                return (
-                    False,
-                    f"Strategy '{strat.upper()}' is severely penalized ({mult:.2f}x). "
-                    f"Confluence {confluence_score:.1f} < required {hurdle:.1f} (+{penalty:.0f} hurdle).",
-                    penalty,
-                )
-        elif mult < 0.65:
-            penalty = 6.0
-            hurdle = base_min_confluence + penalty
-            if confluence_score < hurdle:
-                return (
-                    False,
-                    f"Strategy '{strat.upper()}' is penalized ({mult:.2f}x). "
-                    f"Confluence {confluence_score:.1f} < required {hurdle:.1f} (+{penalty:.0f} hurdle).",
-                    penalty,
-                )
+    # ── Inspection & reporting ───────────────────────────────────────────
 
-        # ── 3. Fuzzy Mistake Memory Matching ─────────────────────────────
-        veto_threshold = base_min_confluence + 8.0
-        signal_regime_family = _regime_family(regime_val)
-
-        for m in reversed(self.mistake_memory[-20:]):
-            mem_strat = m.get("strategy", "")
-            mem_dir = m.get("direction", "")
-            mem_regime_family = _regime_family(m.get("regime_family") or m.get("regime", ""))
-            mem_trap = m.get("trap_type", "")
-
-            # Exact match: same strategy + direction + regime family
-            exact_match = (mem_strat == strat and mem_dir == direction and mem_regime_family == signal_regime_family)
-
-            # Fuzzy match: same direction + same trap type (across any strategy in same regime family)
-            fuzzy_match = (mem_dir == direction and mem_regime_family == signal_regime_family
-                           and mem_trap in ("counter_trend", "volatility_whipsaw", "streak_failure"))
-
-            if exact_match or fuzzy_match:
-                trap = mem_trap or "similar mistake"
-                rule = m.get("rule", "Defensive rule in effect.")
-                match_type = "EXACT" if exact_match else "FUZZY"
-                # Require higher conviction to break past a known mistake
-                if confluence_score < veto_threshold:
-                    return (
-                        False,
-                        f"🛡️ Mistake Guard Veto ({match_type}): Setup matches recent '{trap}' in "
-                        f"{signal_regime_family} (score {confluence_score:.1f} < required {veto_threshold:.1f}). Rule: {rule}",
-                        8.0,
-                    )
-
-        if penalty > 0:
-            return (True, f"Signal cleared adaptive checks (penalty +{penalty:.0f} applied).", penalty)
-        return (True, "Signal cleared all adaptive learning checks.", 0.0)
-
-    # ── Inspection & Reporting ────────────────────────────────────────────
+    def get_size_multiplier(self, strategy_name: str) -> float:
+        """Position-size multiplier from the live-vs-backtest assessment (0 when suspended)."""
+        return float(self._evaluate_health(str(strategy_name).lower())["size_multiplier"])
 
     def get_strategy_multiplier(self, strategy_name: str) -> float:
-        """Get current adaptive multiplier for a given strategy."""
-        return self.strategy_multipliers.get(strategy_name.lower(), 1.0)
+        return self.get_size_multiplier(strategy_name)
 
     def get_confluence_weights(self) -> dict[str, float]:
-        """Get current normalized confluence component weights."""
         return dict(self.component_weights)
 
     def is_strategy_suspended(self, strategy_name: str) -> bool:
-        """Check if a strategy is currently suspended by win-rate gating."""
-        strat = strategy_name.lower()
-        if self._strategy_suspended.get(strat, False):
-            susp_until = self._suspended_until.get(strat)
-            if susp_until and datetime.now(timezone.utc) >= susp_until:
-                self._strategy_suspended[strat] = False
-                self._suspended_until[strat] = None
-                return False
-            if self.strategy_multipliers.get(strat, 1.0) >= 0.8:
-                self._strategy_suspended[strat] = False
-                self._suspended_until[strat] = None
-                return False
-            return True
-        return False
-
-    def reset_adaptive_state(self):
-        """Reset all runtime adaptive weights, streaks, outcomes, and suspensions to clean defaults."""
-        self.strategy_multipliers = {"scalping": 1.0, "day_trading": 1.0, "swing_trading": 1.0}
-        self.component_weights = {
-            "technical": 40.0,
-            "ai_prediction": 25.0,
-            "sentiment": 20.0,
-            "regime": 15.0,
-        }
-        self.mistake_memory.clear()
-        for s in list(self._rolling_outcomes.keys()):
-            self._consecutive_losses[s] = 0
-            self._cooldown_until[s] = None
-            self._strategy_suspended[s] = False
-            self._suspended_until[s] = None
-            self._rolling_outcomes[s].clear()
+        return self._evaluate_health(str(strategy_name).lower())["status"] == "SUSPENDED"
 
     def get_consecutive_losses(self, strategy_name: str) -> int:
-        """Get consecutive loss count for a strategy."""
-        return self._consecutive_losses.get(strategy_name.lower(), 0)
+        return self._consecutive_losses.get(str(strategy_name).lower(), 0)
+
+    def reset_adaptive_state(self, strategy: Optional[str] = None):
+        """Forget the live record (all strategies, or one) and every flag derived from it."""
+        targets = [strategy] if strategy else self._strategies()
+        led = self._ledger()
+        for s in targets:
+            led[s] = []
+            self._clear_strategy_flags(s)
+        self._state.set("ledger", led)
+        self.component_weights = dict(BASE_COMPONENT_WEIGHTS)
+        self._refresh_views()
+
+    def exit_insights(self, strategy: str) -> dict:
+        """What the excursions say about the exit rules (report only)."""
+        e = [x for x in self._ledger(strategy) if x.get("mfe") is not None]
+        if len(e) < 5:
+            return {"n": len(e)}
+        losers = [x for x in e if x["r"] < -0.1]
+        winners = [x for x in e if x["r"] > 0.1]
+        out = {
+            "n": len(e),
+            "losers_reached_1r_pct": round(100 * sum(1 for x in losers if (x["mfe"] or 0) >= 1.0) / len(losers), 1) if losers else None,
+            "losers_reached_half_r_pct": round(100 * sum(1 for x in losers if (x["mfe"] or 0) >= 0.5) / len(losers), 1) if losers else None,
+            "avg_winner_mae_r": round(sum((x["mae"] or 0) for x in winners) / len(winners), 2) if winners else None,
+            "avg_mfe_r": round(sum((x["mfe"] or 0) for x in e) / len(e), 2),
+            "avg_hold_min": round(sum((x["hold_min"] or 0) for x in e) / len(e), 1),
+        }
+        if out["losers_reached_1r_pct"] is not None and len(losers) >= 15 and out["losers_reached_1r_pct"] >= 40:
+            out["note"] = ("Many losers were +1R first — worth backtesting an earlier breakeven/trail "
+                           "for this strategy before changing it.")
+        return out
+
+    def edge_report(self) -> dict:
+        report = {}
+        for s in self._strategies():
+            enabled = bool(self._strategy_cfg(s).get("enabled", False))
+            entries = self._ledger(s)
+            if not enabled and not entries:
+                continue
+            h = self._evaluate_health(s)
+            report[s] = {
+                "enabled": enabled,
+                "status": h["status"],
+                "trades": h["n"],
+                "mean_r": h["mean_r"],
+                "prior_r": h["prior_r"],
+                "z_vs_prior": h["z_vs_prior"],
+                "t_stat": h["t_stat"],
+                "win_rate": h["win_rate"],
+                "total_r": h["total_r"],
+                "size_multiplier": h["size_multiplier"],
+                "suspended_until": h.get("suspended_until"),
+                "consecutive_losses": self._consecutive_losses.get(s, 0),
+                "exits": self.exit_insights(s),
+            }
+        return report
+
+    def _diagnose(self, strategy: str, e: dict, outcome: str, health: dict, learnable: bool) -> tuple[str, str, str]:
+        """Factual description of the trade and of what the learner did about it."""
+        r, mfe, mae = e["r"], e.get("mfe"), e.get("mae")
+        hold = f" after {e['hold_min']:.0f} min" if e.get("hold_min") is not None else ""
+        exc = f" (MFE {mfe:+.2f}R, MAE {mae:+.2f}R)" if mfe is not None and mae is not None else ""
+        if not learnable:
+            cat = "OVERSIZED_POSITION"
+            summary = f"{strategy} {e['dir']} closed {r:+.2f}R{hold} with reckless position size — excluded from learning."
+        elif outcome == "WIN":
+            cat = "TARGET_OR_TRAIL_WIN" if r >= 0.9 else "SMALL_WIN"
+            summary = f"{strategy} {e['dir']} won {r:+.2f}R{hold}{exc}."
+        elif outcome == "SCRATCH":
+            cat = "SCRATCH"
+            summary = f"{strategy} {e['dir']} closed flat ({r:+.2f}R){hold}{exc}."
+        elif mfe is not None and mfe >= 1.0:
+            cat = "GAVE_BACK_PROFIT"
+            summary = f"{strategy} {e['dir']} lost {r:+.2f}R{hold} after being {mfe:+.2f}R in profit{exc}."
+        elif r < -1.3:
+            cat = "SLIPPAGE_OR_GAP"
+            summary = f"{strategy} {e['dir']} lost {r:+.2f}R{hold} — beyond the planned stop (gap, spread or slippage){exc}."
+        else:
+            cat = "STOPPED_OUT"
+            summary = f"{strategy} {e['dir']} stopped out {r:+.2f}R{hold}{exc}."
+        summary += f" Context: {e['session']} session, {e['regime']}."
+
+        st = health["status"]
+        if st == "SUSPENDED":
+            action = f"Strategy suspended: {health.get('reason', 'live edge significantly negative')}."
+        elif st == "LEARNING":
+            action = f"No change — collecting evidence ({health['n']}/{int(self.params['min_trades_to_act'])} trades)."
+        elif st == "PROBATION":
+            action = f"On probation at minimum size ({health.get('probation_trades', 0)} trades since suspension)."
+        elif st == "UNDERPERFORMING":
+            action = (f"Live {health['mean_r']:+.2f}R/trade vs backtest {health['prior_r']:+.2f}R "
+                      f"(z={health['z_vs_prior']:+.1f}) — size reduced to ×{health['size_multiplier']:.2f}.")
+        else:
+            action = (f"Within expected variance — live {health['mean_r']:+.2f}R/trade over {health['n']} trades "
+                      f"vs backtest {health['prior_r']:+.2f}R; size ×{health['size_multiplier']:.2f}.")
+        return cat, summary, action
 
     def sync_federated_state(self) -> dict:
         """
-        Synchronize with collective multi-tenant learning network (cloud hub or local peer pool).
-        Blends global strategy multipliers and absorbs network mistake memories.
+        Read the shared network state for reporting. Remote data never changes
+        local sizing or vetoes: other accounts run other versions, sizes and
+        brokers, so only this account's own live record is evidence here.
         """
         try:
             global_state = self.federated_sync.fetch_global_state()
             if not global_state:
                 return {"status": "no_data"}
-
-            global_mults = global_state.get("strategy_multipliers", {}) or {}
-            # Never trust remote values blindly — clamp to a sane band
-            safe_mults = {}
-            for k, v in global_mults.items():
-                if k in ("scalping", "day_trading", "swing_trading"):
-                    try:
-                        safe_mults[k] = min(1.5, max(0.5, float(v)))
-                    except (TypeError, ValueError):
-                        continue
-            global_mults = safe_mults
-            if global_mults:
-                self.strategy_multipliers = self.federated_sync.blend_multipliers(
-                    self.strategy_multipliers,
-                    global_mults,
-                )
-
-            # Merge global mistake memories into local memory guard
-            global_mistakes = [m for m in (global_state.get("global_mistakes", []) or []) if isinstance(m, dict)][:50]
-            existing_signatures = {
-                f"{m.get('strategy')}_{m.get('direction')}_{m.get('regime')}_{m.get('trap_type')}"
-                for m in self.mistake_memory
-            }
-            added_count = 0
-            for gm in global_mistakes:
-                key = f"{gm.get('strategy')}_{gm.get('direction')}_{gm.get('regime')}_{gm.get('trap_type', gm.get('category'))}"
-                if key not in existing_signatures:
-                    self.mistake_memory.append(gm)
-                    existing_signatures.add(key)
-                    added_count += 1
-
-            if len(self.mistake_memory) > 50:
-                self.mistake_memory = self.mistake_memory[-50:]
-
-            logger.info(
-                f"🌐 Federated Sync Complete | Blended Multipliers: {self.strategy_multipliers} "
-                f"| Absorbed {added_count} new global mistake signatures"
-            )
             return {
                 "status": "success",
-                "blended_multipliers": dict(self.strategy_multipliers),
-                "new_mistakes_absorbed": added_count,
-                "total_mistakes_memorized": len(self.mistake_memory),
-                "total_network_lessons": global_state.get("total_lessons", 0),
+                "network_lessons": global_state.get("total_lessons", 0),
+                "network_multipliers": {
+                    k: v for k, v in (global_state.get("strategy_multipliers", {}) or {}).items()
+                    if k in KNOWN_STRATEGIES and isinstance(v, (int, float))
+                },
+                "local_multipliers": dict(self.strategy_multipliers),
             }
         except Exception as e:
             logger.warning(f"Federated sync failed: {e}")
             return {"status": "error", "error": str(e)}
 
     def get_learning_metrics(self) -> dict:
-        """Expose self-learning metrics for Web Dashboard and Telegram."""
-        recent = crud.get_recent_lessons(limit=5)
-
-        # Calculate rolling win rates
-        rolling_win_rates = {}
-        for strat, outcomes in self._rolling_outcomes.items():
-            if len(outcomes) > 0:
-                wins = sum(1 for o in outcomes if o == "WIN")
-                rolling_win_rates[strat] = round(wins / len(outcomes) * 100, 1)
-            else:
-                rolling_win_rates[strat] = None
-
+        """Metrics for the dashboard and Telegram."""
+        self._refresh_views()
+        try:
+            recent = crud.get_recent_lessons(limit=5)
+        except Exception:
+            recent = []
+        edge = self.edge_report()
         return {
+            "engine": "evidence-v4",
+            "edge_health": edge,
             "adaptive_weights": dict(self.component_weights),
-            "strategy_multipliers": dict(self.strategy_multipliers),
+            "strategy_multipliers": {s: v for s, v in self.strategy_multipliers.items() if s in edge},
             "active_mistakes_memorized": len(self.mistake_memory),
-            "consecutive_losses": dict(self._consecutive_losses),
-            "strategy_suspended": dict(self._strategy_suspended),
-            "rolling_win_rates": rolling_win_rates,
-            "cooldowns_active": {
-                s: self._cooldown_until[s].isoformat() if self._cooldown_until.get(s) else None
-                for s in self._cooldown_until
-            },
+            "vetoed_contexts": list(self.mistake_memory),
+            "consecutive_losses": {s: v for s, v in self._consecutive_losses.items() if s in edge},
+            "strategy_suspended": {s: d["status"] == "SUSPENDED" for s, d in edge.items()},
+            "rolling_win_rates": {s: (round(d["win_rate"] * 100, 1) if d["win_rate"] is not None else None)
+                                  for s, d in edge.items()},
+            "cooldowns_active": {s: v.isoformat() if v else None for s, v in self._cooldown_until.items() if s in edge},
             "federated_sync": {
-                "enabled": self.federated_sync.enabled,
-                "client_id": self.federated_sync.client_id,
-                "sync_url": self.federated_sync.sync_url or "local_peer_pool",
-                "blend_ratio": self.federated_sync.global_blend_ratio,
+                "enabled": getattr(self.federated_sync, "enabled", False),
+                "client_id": getattr(self.federated_sync, "client_id", ""),
+                "sync_url": getattr(self.federated_sync, "sync_url", "") or "local_peer_pool",
+                "influences_sizing": False,
             },
             "recent_lessons": [
                 {

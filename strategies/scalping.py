@@ -1,323 +1,190 @@
 """
-Scalping Strategy (M1-M5) — v2 Oct 2026
+Scalping Strategy — v3 "trend-dip scalper" (Dec 2026, research-validated)
 
-Fast-paced, short-term trades during high-volatility sessions.
+The v2 scalper (M5 EMA/MACD/RSI confluence) had no edge after costs
+(685 trades, E[R] = +0.003). v3 replaces it with the intraday setup that held
+up best on real MT5 history: M15, Oct 2024 – Nov 2026, positive in both halves
+at both cost assumptions (live-path backtest: 489 trades, +0.11R, t = 2.5).
+The edge is thinner in 2026 (+0.06R) than in 2025 (+0.14R), and the same rules
+on M5 were roughly flat — hence half risk and the learner watching it live:
 
-Entry Logic:
-- H1 higher-timeframe trend confirmation gate (MUST align)
-- Price above/below 200 EMA (trend filter)
-- Pullback to 30/60 EMA zone
-- MACD crossover confirms momentum
-- RSI crosses above/below 50 (momentum confirmation)
-- Candlestick confirmation pattern
+    Bias:     D1 trend  — close > EMA200 and EMA50 > EMA200   (mirror for shorts)
+              H1 trend  — EMA50 > EMA200 and close > EMA50     (mirror for shorts)
+              Both read from the last CLOSED bar and must agree.
+    Trigger:  RSI(2) on the closed M15 bar < 10 (a short, sharp dip inside the
+              uptrend) — or > 90 for shorts inside a downtrend.
+    Window:   entries 07:00–20:00 UTC (London + New York liquidity).
+    Risk:     stop 2.5 x ATR(14, M15), target 1.5R, no breakeven / trailing.
+    Time:     closed after 6 hours at the latest, and flat by 20:00 UTC, so a
+              scalp never becomes an overnight / multi-day position.
 
-Exit Logic:
-- SL: 1.5x ATR
-- TP: 1.5:1 risk-reward ratio
-- Active during: London + NY overlap (highest XAUUSD volatility)
+Why it works: gold's higher-timeframe trend is persistent (the same effect
+the H4 ``trend_pullback`` strategy harvests), while very short-term moves
+mean-revert — a 30–60 minute flush against the trend is usually bought (or
+sold) back. Fading the flush *with* the trend combines the two.
+
+This strategy is self-contained: its D1 + H1 filters replace the generic regime
+recommendation, counter-trend veto and confluence score, none of which showed
+predictive value in the v5 backtests.
 """
 
-from datetime import datetime, timezone
+from __future__ import annotations
+
+from datetime import time as dtime, timezone
+from typing import Optional
 
 import pandas as pd
-from loguru import logger
 
 from analysis.technical import TechnicalAnalyzer
 from config.settings import get_settings
 from strategies.base_strategy import BaseStrategy, SignalDirection, TradingSignal
 
 
-class ScalpingStrategy(BaseStrategy):
-    """
-    Scalping strategy for XAUUSD on M1-M5 timeframes.
+def _parse_hhmm(raw, default: dtime) -> dtime:
+    try:
+        hh, mm = str(raw).split(":")[:2]
+        return dtime(int(hh) % 24, int(mm) % 60)
+    except Exception:
+        return default
 
-    Uses triple confirmation: EMA trend + MACD momentum + RSI filter.
-    """
+
+def rsi_wilder(close: pd.Series, period: int) -> pd.Series:
+    """Wilder RSI (alpha = 1/period) — RSI(2) needs the exact smoothing."""
+    delta = close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
+    rs = gain / loss.where(loss != 0)
+    out = 100 - 100 / (1 + rs)
+    # No losses in the window → RSI 100; no gains → 0
+    return out.where(loss != 0, 100.0).where(gain != 0, 0.0)
+
+
+class ScalpingStrategy(BaseStrategy):
+    """Intraday RSI(2) dip/spike fades in the direction of the D1 + H1 trend."""
+
+    self_contained = True
+    version = "3"
 
     def __init__(self):
-        settings = get_settings()
-        params = settings.scalping_params
+        params = dict(get_settings().trading_params.get("scalping", {}) or {})
         super().__init__(name="scalping", params=params)
+        self.timeframes = params.get("timeframes", ["M15", "H1"])
+        self.rsi_period = int(params.get("rsi_period", 2))
+        self.rsi_entry = float(params.get("rsi_entry_threshold", 10))
+        self.d1_ema_fast = int(params.get("d1_ema_fast", 50))
+        self.d1_ema_trend = int(params.get("d1_ema_trend", 200))
+        self.h1_ema_fast = int(params.get("h1_ema_fast", 50))
+        self.h1_ema_trend = int(params.get("h1_ema_trend", 200))
+        self.atr_period = int(params.get("atr_period", 14))
+        self.atr_sl_multiplier = float(params.get("atr_sl_multiplier", 2.5))
+        self.rr_ratio = float(params.get("risk_reward_ratio", 1.5))
+        self.entry_start = _parse_hhmm(params.get("entry_start_utc", "07:00"), dtime(7, 0))
+        self.entry_end = _parse_hhmm(params.get("entry_end_utc", "20:00"), dtime(20, 0))
+        # Extra frames supplied by the caller (live bot / backtester): {"D1": df}
+        self.context: dict = {}
 
-        self.ema_fast = params.get("ema_fast", 30)
-        self.ema_slow = params.get("ema_slow", 60)
-        self.ema_trend = params.get("ema_trend", 200)
-        self.rsi_period = params.get("rsi_period", 14)
-        self.rsi_overbought = params.get("rsi_overbought", 70)
-        self.rsi_oversold = params.get("rsi_oversold", 30)
-        self.rsi_neutral = params.get("rsi_neutral", 50)
-        self.atr_sl_multiplier = params.get("atr_sl_multiplier", 1.5)
-        self.rr_ratio = params.get("risk_reward_ratio", 1.5)
-        self.timeframes = params.get("timeframes", ["M5", "M1"])
+    # The setup rules are the filter — the generic confluence threshold and
+    # session list (which the mode presets would inject) do not apply.
+    @property
+    def min_confluence_score(self) -> float:
+        return 0.0
 
-    def analyze(self, df: pd.DataFrame, higher_tf_df: pd.DataFrame | None = None) -> dict:
-        """Analyze M5 data for scalping signals with H1 confirmation gate."""
-        ta = TechnicalAnalyzer()
+    @min_confluence_score.setter
+    def min_confluence_score(self, val: float):
+        self._min_confluence_score_override = val
 
-        # Ensure indicators are calculated
-        ema_periods = [self.ema_fast, self.ema_slow, self.ema_trend]
-        df = ta.add_ema(df, ema_periods)
-        df = ta.add_rsi(df, self.rsi_period)
-        df = ta.add_macd(df)
-        df = ta.add_atr(df)
+    @property
+    def active_sessions(self) -> list[str]:
+        return []
 
-        # Get the latest values
-        current_price = float(df["close"].iloc[-1])
-        ema_trend_val = float(df[f"ema_{self.ema_trend}"].iloc[-1]) if f"ema_{self.ema_trend}" in df.columns else current_price
-        ema_fast_val = float(df[f"ema_{self.ema_fast}"].iloc[-1]) if f"ema_{self.ema_fast}" in df.columns else current_price
-        ema_slow_val = float(df[f"ema_{self.ema_slow}"].iloc[-1]) if f"ema_{self.ema_slow}" in df.columns else current_price
+    @active_sessions.setter
+    def active_sessions(self, val: list[str]):
+        self._default_sessions = val
 
-        # Trend direction from 200 EMA
-        trend = "BULLISH" if current_price > ema_trend_val else "BEARISH"
+    # ── Trend filters ────────────────────────────────────────────────────
 
-        # ── Higher-TF Trend Confirmation (H1) ────────────────────────────
-        htf_trend = "NEUTRAL"
-        htf_aligned_buy = True
-        htf_aligned_sell = True
-        if higher_tf_df is not None and len(higher_tf_df) > 50:
-            htf_df = ta.add_ema(higher_tf_df.copy(), [20, 50, 200])
-            htf_df = ta.add_adx(htf_df)
-            htf_price = float(htf_df["close"].iloc[-1])
-            htf_ema20 = float(htf_df["ema_20"].iloc[-1]) if "ema_20" in htf_df.columns else htf_price
-            htf_ema50 = float(htf_df["ema_50"].iloc[-1]) if "ema_50" in htf_df.columns else htf_price
-            htf_ema200 = float(htf_df["ema_200"].iloc[-1]) if "ema_200" in htf_df.columns else htf_price
-            htf_adx = float(htf_df["adx"].iloc[-1]) if "adx" in htf_df.columns else 0.0
-            htf_di_plus = float(htf_df["di_plus"].iloc[-1]) if "di_plus" in htf_df.columns else 0.0
-            htf_di_minus = float(htf_df["di_minus"].iloc[-1]) if "di_minus" in htf_df.columns else 0.0
+    @staticmethod
+    def _trend(df: Optional[pd.DataFrame], fast: int, slow: int, price_vs: str) -> str:
+        """
+        UP / DOWN / NEUTRAL from the last closed bar.
+        price_vs="slow": close vs the slow EMA (D1 rule); "fast": close vs the fast EMA (H1 rule).
+        """
+        if df is None or len(df) < slow + 5:
+            return "NEUTRAL"
+        close = df["close"]
+        e_fast = close.ewm(span=fast, adjust=False).mean().iloc[-1]
+        e_slow = close.ewm(span=slow, adjust=False).mean().iloc[-1]
+        last = close.iloc[-1]
+        ref = e_slow if price_vs == "slow" else e_fast
+        if e_fast > e_slow and last > ref:
+            return "UP"
+        if e_fast < e_slow and last < ref:
+            return "DOWN"
+        return "NEUTRAL"
 
-            is_htf_bull = (htf_price > htf_ema50) and (htf_ema20 >= htf_ema50 or htf_price > htf_ema200)
-            is_htf_bear = (htf_price < htf_ema50) and (htf_ema20 <= htf_ema50 or htf_price < htf_ema200)
+    def daily_trend(self, d1: Optional[pd.DataFrame]) -> str:
+        return self._trend(d1, self.d1_ema_fast, self.d1_ema_trend, price_vs="slow")
 
-            if htf_adx >= 25:
-                if htf_di_plus > htf_di_minus and is_htf_bull:
-                    htf_trend = "BULLISH"
-                    htf_aligned_sell = False  # H1 bullish → selling blocked
-                elif htf_di_minus > htf_di_plus and is_htf_bear:
-                    htf_trend = "BEARISH"
-                    htf_aligned_buy = False  # H1 bearish → buying blocked
-                else:
-                    htf_trend = "NEUTRAL"
-            elif is_htf_bull and not is_htf_bear:
-                htf_trend = "BULLISH"
-                htf_aligned_sell = False
-            elif is_htf_bear and not is_htf_bull:
-                htf_trend = "BEARISH"
-                htf_aligned_buy = False
-            else:
-                htf_trend = "NEUTRAL" 
+    def hourly_trend(self, h1: Optional[pd.DataFrame]) -> str:
+        return self._trend(h1, self.h1_ema_fast, self.h1_ema_trend, price_vs="fast")
 
-        # Pullback detection: price near fast/slow EMA zone
-        dist_fast = abs(current_price - ema_fast_val) / current_price * 100
-        dist_slow = abs(current_price - ema_slow_val) / current_price * 100
-        pullback_zone = min(dist_fast, dist_slow)
-        pullback_limit = float(get_settings().scalping_params.get("pullback_tolerance_pct", 0.25))
-        is_in_pullback = pullback_zone <= pullback_limit
+    def in_entry_window(self) -> bool:
+        now = self.current_time().astimezone(timezone.utc).time()
+        return self.entry_start <= now < self.entry_end
 
-        # EMA crossover
-        ema_cross = ta.detect_ema_crossover(df, self.ema_fast, self.ema_slow)
+    # ── Pipeline ─────────────────────────────────────────────────────────
 
-        # MACD crossover
-        macd_cross = ta.detect_macd_crossover(df)
-
-        # RSI
-        rsi_signal = ta.get_rsi_signal(df, self.rsi_overbought, self.rsi_oversold)
-
-        # Candlestick patterns
-        patterns = ta.detect_candlestick_patterns(df)
-
-        # ATR for SL/TP
-        atr = float(df["atr"].iloc[-1]) if "atr" in df.columns and not pd.isna(df["atr"].iloc[-1]) else 1.0
-
-        # Volume intensity for confluence bonus
-        volume_intensity = 1.0
-        if "volume" in df.columns:
-            vol_sma = df["volume"].rolling(20).mean()
-            if not vol_sma.isna().iloc[-1] and vol_sma.iloc[-1] > 0:
-                volume_intensity = float(df["volume"].iloc[-1] / vol_sma.iloc[-1])
-
+    def analyze(self, df: pd.DataFrame, higher_tf_df: Optional[pd.DataFrame] = None) -> dict:
+        df = TechnicalAnalyzer.add_atr(df, self.atr_period)
+        rsi = rsi_wilder(df["close"], self.rsi_period)
+        last = df.iloc[-1]
+        d1 = (self.context or {}).get("D1")
         return {
-            "current_price": current_price,
-            "trend": trend,
-            "htf_trend": htf_trend,
-            "htf_aligned_buy": htf_aligned_buy,
-            "htf_aligned_sell": htf_aligned_sell,
-            "is_in_pullback": is_in_pullback,
-            "pullback_distance_pct": pullback_zone,
-            "ema_crossover": ema_cross,
-            "macd_crossover": macd_cross,
-            "rsi": rsi_signal,
-            "candlestick_patterns": patterns,
-            "atr": atr,
-            "ema_trend_value": ema_trend_val,
-            "ema_fast_value": ema_fast_val,
-            "ema_slow_value": ema_slow_val,
-            "volume_intensity": volume_intensity,
+            "current_price": float(last["close"]),
+            "rsi": float(rsi.iloc[-1]) if rsi.iloc[-1] == rsi.iloc[-1] else 50.0,
+            "atr": float(last["atr"]) if last["atr"] == last["atr"] else 0.0,
+            "d1_trend": self.daily_trend(d1),
+            "h1_trend": self.hourly_trend(higher_tf_df),
+            "in_window": self.in_entry_window(),
+            "volume_intensity": 1.0,
         }
 
     def generate_signal(self, df: pd.DataFrame, analysis: dict) -> TradingSignal:
-        """Generate scalping signal from analysis."""
-        score = 0
-        reasons = []
+        price, rsi = analysis["current_price"], analysis["rsi"]
+        d1, h1 = analysis["d1_trend"], analysis["h1_trend"]
         direction = SignalDirection.HOLD
+        reasons = [f"D1 {d1} / H1 {h1}", f"RSI({self.rsi_period}) = {rsi:.1f}"]
 
-        trend = analysis["trend"]
-        rsi = analysis["rsi"]
-        macd = analysis["macd_crossover"]
-        ema = analysis["ema_crossover"]
-        patterns = analysis["candlestick_patterns"]
-        in_pullback = analysis["is_in_pullback"]
-
-        # ── Higher-TF Gate Check ──────────────────────────────────────────
-        htf_aligned_buy = analysis.get("htf_aligned_buy", True)
-        htf_aligned_sell = analysis.get("htf_aligned_sell", True)
-        htf_trend = analysis.get("htf_trend", "NEUTRAL")
-
-        # ── Dead Asian Hours / Low Volume Shield ──────────────────────────
-        vol_intensity = analysis.get("volume_intensity", 1.0)
-        now_hour = self.current_time().astimezone(timezone.utc).hour
-        is_asian_dead_hours = (now_hour >= 21 or now_hour < 7)
-        if is_asian_dead_hours and vol_intensity < 1.0:
-            reasons.append(
-                f"🚫 Asian Dead Zone: Low volume chop ({vol_intensity:.1f}x avg) — scalping entry blocked"
-            )
-            htf_aligned_buy = False
-            htf_aligned_sell = False
-
-        # ── BULLISH SETUP ────────────────────────────────────────────────
-        bullish_score = 0
-
-        # 0. HTF Gate: H1 must not be bearish for BUY entries
-        if not htf_aligned_buy:
-            reasons.append(f"🚫 HTF GATE: H1 trend is {htf_trend} — BUY blocked")
-            bullish_score = 0  # Force zero — cannot buy against H1
-        else:
-            pass  # Continue scoring
-
-        # 1. Trend filter: Price above 200 EMA (+15)
-        if htf_aligned_buy and trend == "BULLISH":
-            bullish_score += 15
-            reasons.append("✅ Price above 200 EMA (bullish trend)")
-
-        # 2. Pullback to EMA zone (+15)
-        if htf_aligned_buy and in_pullback and trend == "BULLISH":
-            bullish_score += 15
-            reasons.append(f"✅ Pullback to EMA zone ({analysis['pullback_distance_pct']:.2f}%)")
-
-        # 3. MACD bullish crossover (+20)
-        if htf_aligned_buy and macd["crossover"] == "BULLISH":
-            bullish_score += 20
-            if macd["just_crossed"]:
-                bullish_score += 5  # Bonus for fresh cross
-                reasons.append("✅ MACD bullish crossover (FRESH)")
-            else:
-                reasons.append("✅ MACD bullish momentum")
-
-        # 4. RSI above 50 (+15)
-        if htf_aligned_buy and rsi["above_50"] and rsi["zone"] != "OVERBOUGHT":
-            bullish_score += 15
-            reasons.append(f"✅ RSI at {rsi['value']:.1f} (above 50, not overbought)")
-
-        # 5. RSI divergence bonus (+10)
-        if rsi["divergence"] == "BULLISH":
-            bullish_score += 10
-            reasons.append("✅ Bullish RSI divergence detected")
-
-        # 6. Candlestick confirmation (+10)
-        bullish_patterns = [p for p in patterns if p["direction"] == "BULLISH"]
-        if bullish_patterns:
-            bullish_score += 10
-            reasons.append(f"✅ Bullish candle: {bullish_patterns[0]['name']}")
-
-        # ── BEARISH SETUP ────────────────────────────────────────────────
-        bearish_score = 0
-
-        # 0. HTF Gate: H1 must not be bullish for SELL entries
-        if not htf_aligned_sell:
-            reasons.append(f"🚫 HTF GATE: H1 trend is {htf_trend} — SELL blocked")
-            bearish_score = 0
-
-        if htf_aligned_sell and trend == "BEARISH":
-            bearish_score += 15
-            reasons.append("✅ Price below 200 EMA (bearish trend)")
-
-        if htf_aligned_sell and in_pullback and trend == "BEARISH":
-            bearish_score += 15
-            reasons.append(f"✅ Pullback to EMA zone ({analysis['pullback_distance_pct']:.2f}%)")
-
-        if htf_aligned_sell and macd["crossover"] == "BEARISH":
-            bearish_score += 20
-            if macd["just_crossed"]:
-                bearish_score += 5
-                reasons.append("✅ MACD bearish crossover (FRESH)")
-            else:
-                reasons.append("✅ MACD bearish momentum")
-
-        if htf_aligned_sell and not rsi["above_50"] and rsi["zone"] != "OVERSOLD":
-            bearish_score += 15
-            reasons.append(f"✅ RSI at {rsi['value']:.1f} (below 50, not oversold)")
-
-        if rsi["divergence"] == "BEARISH":
-            bearish_score += 10
-            reasons.append("✅ Bearish RSI divergence detected")
-
-        bearish_patterns = [p for p in patterns if p["direction"] == "BEARISH"]
-        if bearish_patterns:
-            bearish_score += 10
-            reasons.append(f"✅ Bearish candle: {bearish_patterns[0]['name']}")
-
-        # ── Determine Direction ──────────────────────────────────────────
-        min_tech = self.min_technical_score
-        if bullish_score > bearish_score and bullish_score >= min_tech:
+        if not analysis["in_window"]:
+            reasons.append(f"⏸ Outside entry window {self.entry_start:%H:%M}–{self.entry_end:%H:%M} UTC")
+        elif d1 == "UP" and h1 == "UP" and rsi < self.rsi_entry:
             direction = SignalDirection.BUY
-            score = bullish_score
-        elif bearish_score > bullish_score and bearish_score >= min_tech:
+            reasons.append(f"✅ Short-term flush (RSI {rsi:.1f} < {self.rsi_entry:.0f}) inside a D1+H1 uptrend")
+        elif d1 == "DOWN" and h1 == "DOWN" and rsi > 100 - self.rsi_entry:
             direction = SignalDirection.SELL
-            score = bearish_score
+            reasons.append(f"✅ Short-term spike (RSI {rsi:.1f} > {100 - self.rsi_entry:.0f}) inside a D1+H1 downtrend")
+        elif d1 != h1 or d1 == "NEUTRAL":
+            reasons.append("⏸ D1 and H1 trends do not agree")
         else:
-            score = max(bullish_score, bearish_score)
-            reasons.append(
-                f"⏸ Technical score {score} below strategy setup threshold {min_tech}"
-            )
+            reasons.append("⏸ No RSI extreme on this bar")
 
-        # Calculate SL/TP
-        entry_price = analysis["current_price"]
-        sl, tp = self.get_sl_tp(df, direction, entry_price)
-        rr = abs(tp - entry_price) / abs(sl - entry_price) if abs(sl - entry_price) > 0 else 0
-
+        sl, tp = self.get_sl_tp(df, direction, price)
+        if direction != SignalDirection.HOLD and (sl == 0.0 or tp == 0.0):
+            direction = SignalDirection.HOLD
+            reasons.append("⏸ ATR unavailable — cannot size the stop")
+        rr = abs(tp - price) / abs(sl - price) if direction != SignalDirection.HOLD and sl != price else 0.0
+        score = 100.0 if direction != SignalDirection.HOLD else 0.0
         return TradingSignal(
-            direction=direction,
-            strategy=self.name,
-            timeframe=self.timeframes[0],
-            confidence=min(score, 100),
-            entry_price=entry_price,
-            stop_loss=sl,
-            take_profit=tp,
-            risk_reward_ratio=rr,
-            technical_score=score,
-            reasons=reasons,
-            metadata=analysis,
+            direction=direction, strategy=self.name, timeframe=self.timeframes[0],
+            confidence=score, entry_price=price, stop_loss=sl, take_profit=tp,
+            risk_reward_ratio=rr, technical_score=score, reasons=reasons, metadata=analysis,
         )
 
-    def get_sl_tp(
-        self,
-        df: pd.DataFrame,
-        direction: SignalDirection,
-        entry_price: float,
-    ) -> tuple[float, float]:
-        """Calculate ATR-based SL and TP for scalping."""
-        atr = self.atr_of(df) or 1.0
-
-        sl_distance = atr * self.atr_sl_multiplier
-        tp_distance = sl_distance * self.rr_ratio
-
+    def get_sl_tp(self, df: pd.DataFrame, direction: SignalDirection, entry_price: float) -> tuple[float, float]:
+        atr = self.atr_of(df, self.atr_period) or 0.0
+        if direction == SignalDirection.HOLD or atr <= 0:
+            return 0.0, 0.0
+        risk = atr * self.atr_sl_multiplier
         if direction == SignalDirection.BUY:
-            sl = round(entry_price - sl_distance, 2)
-            tp = round(entry_price + tp_distance, 2)
-        elif direction == SignalDirection.SELL:
-            sl = round(entry_price + sl_distance, 2)
-            tp = round(entry_price - tp_distance, 2)
-        else:
-            sl = 0.0
-            tp = 0.0
-
-        return sl, tp
+            return round(entry_price - risk, 2), round(entry_price + risk * self.rr_ratio, 2)
+        return round(entry_price + risk, 2), round(entry_price - risk * self.rr_ratio, 2)

@@ -13,6 +13,8 @@ the live bot uses (``strategies.decision.evaluate_strategy``):
 * SL/TP distances are re-anchored to the fill price, like the live executor;
 * breakeven + partial close + ATR trail mirror ``TrailingStopManager``;
 * the H1 structural-break smart exit mirrors the live bot;
+* per-strategy time exits (``max_hold_minutes``, ``flatten_after_utc``) mirror
+  the live bot's time-stop;
 * when SL and TP fall inside the same bar the SL is assumed first.
 
 Results are reported in R (multiples of initial risk) so strategies with
@@ -35,11 +37,12 @@ import pandas as pd
 
 from analysis.technical import TechnicalAnalyzer
 from config.settings import DATA_DIR, get_settings
-from strategies.decision import STRATEGY_FRAMES, evaluate_strategy
+from strategies.decision import CONTEXT_FRAMES, STRATEGY_FRAMES, evaluate_strategy
 
 HISTORY_DIR = DATA_DIR / "history"
 
 TF_DURATION = {
+    "M1": timedelta(minutes=1),
     "M5": timedelta(minutes=5),
     "M15": timedelta(minutes=15),
     "H1": timedelta(hours=1),
@@ -60,6 +63,29 @@ def server_to_utc(ts: pd.Timestamp, server_offset_hours: Optional[float] = None)
         ny = (ts - timedelta(hours=2)).tz_convert("America/New_York")
         server_offset_hours = 3 if ny.dst() and ny.dst() != timedelta(0) else 2
     return (ts - timedelta(hours=server_offset_hours)).to_pydatetime()
+
+
+def server_to_utc_index(idx: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """Vectorised ``server_to_utc`` for a whole index."""
+    idx = pd.DatetimeIndex(idx)
+    if idx.tz is None:
+        idx = idx.tz_localize("UTC")
+    ny = (idx - timedelta(hours=2)).tz_convert("America/New_York")
+    std = ny.tz_localize(None) - (ny.tz_convert("UTC").tz_localize(None) - timedelta(hours=5))
+    in_dst = std != timedelta(0)  # NY offset -4h (DST) instead of -5h
+    offsets = np.where(in_dst, 3, 2)
+    return idx - pd.to_timedelta(offsets, unit="h")
+
+
+def _parse_hhmm(raw) -> Optional[int]:
+    """'20:00' → minutes after midnight (None when unset/invalid)."""
+    if raw in (None, "", False):
+        return None
+    try:
+        hh, mm = str(raw).split(":")[:2]
+        return (int(hh) % 24) * 60 + int(mm) % 60
+    except Exception:
+        return None
 
 
 def load_history(symbol: str, tf: str, history_dir: Path = HISTORY_DIR) -> pd.DataFrame:
@@ -110,6 +136,8 @@ class BacktestConfig:
     structural_exit: Optional[bool] = None
     structural_break_atr: Optional[float] = None
     trail_only_after_breakeven: Optional[bool] = None
+    max_hold_minutes: Optional[float] = None      # 0 = no limit
+    flatten_after_utc: Optional[str] = None       # "HH:MM" — close positions from this UTC time on
 
     def resolved(self, strategy: str = "") -> "BacktestConfig":
         """Fill unset fields from the live config, including per-strategy overrides."""
@@ -131,6 +159,11 @@ class BacktestConfig:
                                   if c.structural_break_atr is None else c.structural_break_atr)
         if not ts.get("enabled", True):
             c.breakeven_rr = float("inf")
+        strat_cfg = s.trading_params.get(strategy, {}) or {}
+        if c.max_hold_minutes is None:
+            c.max_hold_minutes = float(strat_cfg.get("max_hold_minutes", 0) or 0)
+        if c.flatten_after_utc is None:
+            c.flatten_after_utc = strat_cfg.get("flatten_after_utc") or ""
         return c
 
 
@@ -195,6 +228,17 @@ def run_strategy(
 
     base_close = base.index + TF_DURATION[tf]
     htf_close = higher.index + TF_DURATION[htf]
+    ctx_frames = {ctf: (frames[ctf], frames[ctf].index + TF_DURATION[ctf]) for ctf in CONTEXT_FRAMES.get(name, ())}
+
+    # Time-stop rules (live: TradingBot._enforce_time_exits)
+    max_hold_bars = int(np.ceil(cfg.max_hold_minutes * 60 / TF_DURATION[tf].total_seconds())) if cfg.max_hold_minutes else 0
+    flatten_min = _parse_hhmm(cfg.flatten_after_utc)
+    if flatten_min is not None:
+        utc_close = server_to_utc_index(base_close)
+        minute_of_day = (utc_close.hour * 60 + utc_close.minute).to_numpy()
+        flatten_now = minute_of_day >= flatten_min
+    else:
+        flatten_now = None
 
     first = max(LIVE_WINDOW, int(base.index.searchsorted(start)) if start is not None else 0)
     last = int(base.index.searchsorted(end)) if end is not None else len(base)
@@ -293,6 +337,10 @@ def run_strategy(
                         broke = (last_h1["close"] < prev_h1["low"]) if is_buy else (last_h1["close"] > prev_h1["high"])
                         if broke and loss > cfg.structural_break_atr * h1_atr:
                             close_pos(i, bar_close - slip if is_buy else bar_close + slip, "STRUCTURE")
+                # Time stop: max holding time / end-of-day flat
+                if pos is not None and ((max_hold_bars and pos.bars_held >= max_hold_bars)
+                                        or (flatten_now is not None and flatten_now[i])):
+                    close_pos(i, bar_close - slip if is_buy else bar_close + slip, "TIME")
 
         # ── 3. Decide at this bar's close (only when flat) ───────────────
         if pos is None and pending is None and i < last:
@@ -303,12 +351,17 @@ def run_strategy(
             regime = regimes.at(t_close)
             if regime is not None and not getattr(regime, "should_trade", True):
                 continue
+            context = {}
+            for ctf, (cdf, cclose) in ctx_frames.items():
+                k = int(cclose.searchsorted(t_close, side="right"))
+                context[ctf] = cdf.iloc[max(0, k - LIVE_WINDOW):k] if k > 0 else None
             d = evaluate_strategy(
                 name, strategy, df, htf_df, regime,
                 ai_prediction=None, sentiment=None,
                 aggregator=aggregator, regime_detector=regimes.detector,
                 session_config=session_cfg, allow_counter=allow_counter,
                 now_utc=server_to_utc(t_close), attention_scorer=attention,
+                context=context,
             )
             if d.should_execute:
                 s = d.signal

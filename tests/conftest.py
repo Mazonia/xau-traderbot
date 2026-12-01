@@ -23,6 +23,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 os.environ.update({
     "DATABASE_URL": f"sqlite:///{(_TEST_ROOT / 'test_trading_bot.db').as_posix()}",
     "FEDERATED_POOL_FILE": str(_TEST_ROOT / "federated_sync_pool.json"),
+    "LEARNER_STATE_FILE": str(_TEST_ROOT / "learner_state.json"),
     "FEDERATED_SYNC_URL": "",
     "FEDERATED_SYNC_KEY": "",
     "TELEGRAM_BOT_TOKEN": "",

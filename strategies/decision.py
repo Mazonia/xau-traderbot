@@ -21,11 +21,21 @@ from strategies.base_strategy import TradingSignal
 
 # strategy → (signal timeframe, higher timeframe)
 STRATEGY_FRAMES = {
-    "scalping": ("M5", "H1"),
+    "scalping": ("M15", "H1"),
     "day_trading": ("H1", "H4"),
     "swing_trading": ("H4", "D1"),
     "trend_pullback": ("H4", "D1"),
 }
+
+# strategy → extra closed-bar frames it reads (handed over as ``strategy.context``)
+CONTEXT_FRAMES = {
+    "scalping": ("D1",),
+}
+
+
+def context_for(name: str, frames: dict) -> dict:
+    """The extra frames ``name`` needs, picked from a {timeframe: df} dict."""
+    return {tf: frames.get(tf) for tf in CONTEXT_FRAMES.get(name, ())}
 
 
 @dataclass
@@ -104,6 +114,7 @@ def evaluate_strategy(
     now_utc: Optional[datetime] = None,
     attention_scorer=None,
     check_regime_recommendation: bool = True,
+    context: Optional[dict] = None,
 ) -> Decision:
     """Run one strategy on closed bars and score it. Never raises."""
     now_utc = now_utc or datetime.now(timezone.utc)
@@ -130,6 +141,8 @@ def evaluate_strategy(
         # Strategies read the clock for time-of-day filters; give them the
         # simulated/bar clock instead of the wall clock.
         strategy.now_utc = now_utc
+        if hasattr(strategy, "context"):
+            strategy.context = context or {}
         work = df.copy()
         analysis = strategy.analyze(work, higher_tf_df=higher_tf_df.copy() if higher_tf_df is not None else None)
         # Pass the ANALYZED frame: SL/TP are sized from its ATR column.

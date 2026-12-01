@@ -203,11 +203,7 @@ class Settings(BaseSettings):
         params_path = CONFIG_DIR / "trading_params.yaml"
         if params_path.exists():
             try:
-                with open(params_path, "r", encoding="utf-8") as f:
-                    data = yaml.safe_load(f) or {}
-                data["active_mode"] = clean_name
-                with open(params_path, "w", encoding="utf-8") as f:
-                    yaml.safe_dump(data, f, sort_keys=False)
+                update_yaml_scalar(params_path, None, "active_mode", clean_name)
             except Exception as e:
                 import logging
                 logging.getLogger("Settings").error(f"Failed to persist active mode to YAML: {e}")
@@ -360,6 +356,59 @@ class Settings(BaseSettings):
             return int(self.execution_params.get("magic_number", BOT_MAGIC_NUMBER))
         except (TypeError, ValueError):
             return BOT_MAGIC_NUMBER
+
+
+def update_yaml_scalar(path: Path, section: str | None, key: str, value) -> None:
+    """
+    Set ``section.key: value`` (or top-level ``key`` when section is None) in a
+    YAML file by editing that one line, so comments and layout survive. A full
+    ``yaml.safe_dump`` round-trip used to strip every comment from the config.
+    """
+    import re
+
+    text = Path(path).read_text(encoding="utf-8")
+    rendered = yaml.safe_dump(value, default_flow_style=True).strip()
+    if rendered.endswith("\n..."):
+        rendered = rendered[:-4].strip()
+    if rendered.endswith("..."):
+        rendered = rendered[:-3].strip()
+    lines = text.splitlines(keepends=True)
+
+    def _set(idx: int, indent: str):
+        comment = ""
+        m = re.search(r"\s+#.*$", lines[idx].rstrip("\n"))
+        if m:
+            comment = m.group(0)
+        lines[idx] = f"{indent}{key}: {rendered}{comment}\n"
+
+    if section is None:
+        for i, line in enumerate(lines):
+            if re.match(rf"^{re.escape(key)}:", line):
+                _set(i, "")
+                break
+        else:
+            lines.insert(0, f"{key}: {rendered}\n")
+    else:
+        start = next((i for i, line in enumerate(lines) if re.match(rf"^{re.escape(section)}:\s*(#.*)?$", line)), None)
+        if start is None:
+            if lines and not lines[-1].endswith("\n"):
+                lines[-1] += "\n"
+            lines += [f"{section}:\n", f"  {key}: {rendered}\n"]
+        else:
+            end = next((i for i in range(start + 1, len(lines))
+                        if lines[i].strip() and not lines[i].startswith((" ", "\t", "#"))), len(lines))
+            for i in range(start + 1, end):
+                if re.match(rf"^  {re.escape(key)}:", lines[i]):
+                    _set(i, "  ")
+                    break
+            else:
+                lines.insert(start + 1, f"  {key}: {rendered}\n")
+
+    new_text = "".join(lines)
+    yaml.safe_load(new_text)  # never write a file that no longer parses
+    tmp = Path(path).with_suffix(".yaml.tmp")
+    tmp.write_text(new_text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 # ── Singleton ──────────────────────────────────────────────────────────────

@@ -103,33 +103,6 @@ def test_signal_aggregator_ai_hold_threshold_scaling():
     assert result.should_execute is True, "High-conviction technical setup must execute when AI is neutral HOLD"
 
 
-def test_trade_learner_rehabilitation():
-    """Verify that a penalized strategy recovers its multiplier after period of dormancy."""
-    learner = TradeLearner()
-    learner._strategy_suspended["scalping"] = False
-    learner.strategy_multipliers["scalping"] = 0.45  # severely penalized
-
-    # Screen with simulated dormant memory (> 12h ago)
-    old_time = (datetime.now(timezone.utc) - timedelta(hours=18)).isoformat()
-    learner.mistake_memory = [{
-        "strategy": "scalping",
-        "direction": "BUY",
-        "timestamp": old_time,
-        "trap_type": "marginal_confluence",
-        "regime_family": "RANGING",
-    }]
-
-    approved, reason, penalty = learner.screen_prospective_signal(
-        strategy_name="scalping",
-        direction="BUY",
-        confluence_score=60.0,
-        regime_val="RANGING",
-    )
-    # The multiplier should have rehabilitated from 0.45 towards 1.0 (exceeding 0.55)
-    assert learner.strategy_multipliers["scalping"] > 0.55
-    assert approved is True
-
-
 def test_trade_executor_sync_positions_preserves_strategy():
     """Verify that sync_positions preserves exact trade strategy to prevent misattribution."""
     mock_mt5 = MagicMock()

@@ -202,18 +202,6 @@ async def test_killswitch_command_toggles_guardian(tmp_path):
 
 # ── Learner fix ──────────────────────────────────────────────────────────
 
-def test_learner_rewards_ai_when_it_agreed_with_winner():
-    from ai.trade_learner import TradeLearner
-    tl = TradeLearner()
-    tl.reset_adaptive_state()
-    before = tl.component_weights["ai_prediction"]
-    tl._adapt_confluence_weights("WIN", {"ai_prediction": "BUY", "direction": "BUY", "sentiment_score": 0})
-    assert tl.component_weights["ai_prediction"] > before - 0.01  # normalized, but relatively up
-    share_before = before / 100.0
-    share_after = tl.component_weights["ai_prediction"] / sum(tl.component_weights.values())
-    assert share_after > share_before
-
-
 def test_federated_multipliers_are_clamped():
     from ai.trade_learner import TradeLearner
     tl = TradeLearner()

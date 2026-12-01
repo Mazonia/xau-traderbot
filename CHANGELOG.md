@@ -7,6 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [v5.1.0] - 2026-12-01 - Intraday Scalper & Evidence-Based Learning
+
+### 🔎 Why
+- The only enabled strategy (`trend_pullback`) holds trades for days or weeks by design, so the bot had no intraday activity.
+- The self-learning engine could not tell an edge from bad luck:
+  - Each loss cut a strategy's multiplier by 22%, while a win added about 3%×R. Any normal win rate drifted to the floor.
+  - A single loss vetoed similar setups afterwards.
+  - A win rate under 30% over 10 trades suspended strategies whose normal win rate is 35–40%.
+
+### ✨ Scalping v3: trend-dip scalper (enabled)
+- **Rules**: runs on M15. The D1 trend (close and EMA50 vs EMA200) and the H1 trend (EMA50 vs EMA200, close vs EMA50) must agree. It buys when RSI(2) < 10 in an uptrend and sells when RSI(2) > 90 in a downtrend. Entries are taken 07:00–20:00 UTC. The stop is 2.5×ATR(14) and the target 1.5R, with no breakeven, partial close or trail.
+- **Time stop**: a scalp is closed after 6 hours (`max_hold_minutes: 360`) and the bot is flat by 20:00 UTC (`flatten_after_utc`). The live bot and the backtester both enforce it.
+- **Backtest** (live decision path, $0.30 spread + slippage, Oct 2024 – Nov 2026):
+  - 489 trades, 52.4% winners, **+0.11R/trade**, PF 1.29, t = 2.48, max drawdown −12.1R.
+  - In-sample +0.13R; most recent 30%: +0.06R, positive but not significant on its own. By year: 2025 +0.14R (t = 2.4), 2026 +0.06R (t = 0.8).
+  - Research run: positive in both halves at $0.40 and $0.21 round-trip costs.
+  - The same rules on M5 (Mar–Nov 2026) were roughly flat (+0.01 to +0.03R). The edge is real over two years but thinner recently, so the scalper is sized at half risk and the learner checks it against +0.10R.
+- **Sizing**: scalps risk half the mode's per-trade risk (`risk_multiplier: 0.5`).
+- The v2 M5 scalper (E[R] +0.003 over 685 trades) is replaced. The learner's record for scalping starts fresh (`version: '3'`).
+- **Plumbing**:
+  - Strategies can receive extra context frames (`CONTEXT_FRAMES`, D1 for the scalper).
+  - The bot fetches M15.
+  - The scalper is excluded from the H1 structural exit and AI invalidation, since it trades against short-term structure by design.
+
+### 🧠 Evidence-based learner (v4)
+- **Live record in R**: each closed trade is stored per strategy with direction, session, regime, holding time and MFE/MAE, in `data/learner_state.json`.
+- **Judged against the backtest**: each strategy's live recency-weighted mean is turned into a z-score against its `expected_r`.
+  - Size multiplier = `clamp(1 + 0.15·z, 0.5, 1.25)`, applied on top of the regime and strategy multipliers.
+  - Below 10 trades the learner has no influence.
+  - With 30+ trades and t ≤ −2 the strategy is suspended for 7 days, then trades on probation at minimum size.
+- **Context vetoes** need 20+ trades, a mean below −0.10R and t ≤ −2. Single-loss "mistake memory" vetoes are gone.
+- **Streak breaker** is calibrated to each strategy's win rate (`expected_win_rate`). It triggers only on a streak with less than a 1% chance.
+- **Exit diagnostics**: reports, for example, the share of losers that were +1R first. Exit rules are reported on, never auto-tuned.
+- **Confluence weights** move only on measured R differences between trades where the AI or the news agreed and trades where they did not.
+- **Lessons** are factual descriptions (R, hold time, excursions, context) plus what the learner did. The canned "rules" are gone.
+- Federated data is shown for reference but never changes local sizing or vetoes.
+- `learner_gating` is now on for `trend_pullback` too. The learner only acts on significant evidence, so this is safe.
+- Telegram `/learning` and the dashboard show live edge vs backtest per strategy.
+
+### 🐛 Fixes
+- **Partial-close P&L was lost**: `get_closed_deal_info` returned only the last exit deal, so the TP1 partial's profit never reached the DB, the stats or the learner. Exit deals are now summed (VWAP exit price).
+- **Config comments stripped**: switching mode, or changing lot/risk from Telegram, re-dumped `trading_params.yaml`. One-line in-place updates (`update_yaml_scalar`) now keep comments and layout.
+- **Telegram signals screen crashed** whenever a strategy had a setup (`TradingSignal.score` does not exist). It also ran the scalper on 100 M5 bars without a D1 trend. It now shows the real scalper and trend-pullback signals on the last closed bar.
+- `scripts/backtest.py` crashed printing `≈` on Windows consoles.
+- Hold times are measured with the bot's UTC clock. MT5 deal times are broker server time (UTC+2/+3).
+
+### 🧪 Tests
+- 22 new tests in `tests/test_v51_scalper_learner.py`. Tests of the removed heuristics were deleted or adapted.
+- 173 tests pass. The learner state is isolated in tests (`LEARNER_STATE_FILE`).
+
+---
+
 ## [v5.0.0] - 2026-11-30 - Evidence-Driven Trading Core
 
 ### 🔎 Why

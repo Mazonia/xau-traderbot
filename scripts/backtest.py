@@ -58,11 +58,11 @@ def _worker(args: tuple) -> tuple[str, list[dict]]:
     _apply_overrides(mode, sets)
 
     from backtesting.engine import BacktestConfig, load_history, run_strategy
-    from strategies.decision import STRATEGY_FRAMES
+    from strategies.decision import CONTEXT_FRAMES, STRATEGY_FRAMES
 
     symbol = get_settings().symbol
     tf, htf = STRATEGY_FRAMES[name]
-    frames = {t: load_history(symbol, t) for t in {tf, htf, "H1", "H4"}}
+    frames = {t: load_history(symbol, t) for t in {tf, htf, "H1", "H4", *CONTEXT_FRAMES.get(name, ())}}
     trades = run_strategy(
         name, frames,
         start=pd.Timestamp(start, tz="UTC") if start else None,
@@ -76,7 +76,7 @@ def _worker(args: tuple) -> tuple[str, list[dict]]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--strategies", default="scalping,day_trading,swing_trading")
+    ap.add_argument("--strategies", default="scalping,trend_pullback")
     ap.add_argument("--start", default=None, help="UTC date; default depends on strategy")
     ap.add_argument("--end", default=None)
     ap.add_argument("--mode", default=None, help="safe | moderate | aggressive (default: active mode)")
@@ -85,6 +85,9 @@ def main() -> int:
     ap.add_argument("--no-attention", action="store_true")
     ap.add_argument("--tag", default="", help="label for the output files")
     args = ap.parse_args()
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
 
     logger.remove()
     logger.add(sys.stderr, level="ERROR")
