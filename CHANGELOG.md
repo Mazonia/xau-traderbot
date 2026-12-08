@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [v5.3.0] - 2026-12-08 - Popular discretionary methods, tested
+
+### 🔎 Why
+Two retail methods were requested: **The CoffieFX** ("TCF Strategies" / "TCF Breakdown" playlists, 9 of 11 transcripts read) and **Trades By Sci's ICC** (indication → correction → continuation). Neither publishes statistics; every video shows a hand-picked winner. Both were turned into rules and backtested on the live path before deciding anything.
+
+### ✨ Added (research only — not registered in the live bot)
+- `strategies/price_action.py`: fractal swing points, "turning point" level clustering, engulfing / rejection confirmation candles, EMA trend. Shared, closed-bar only, no look-ahead.
+- `strategies/sr_retest.py` — TCF: H1 confirmation candle at an H4 level that price has turned at 2+ times, with the D1 trend; stop just past the candle; target the next level.
+- `strategies/icc.py` — ICC: H4 break of structure, H1 pullback of at least 38.2% that does not take out the origin, entry on the first H1 close back through the pullback's lower high. Bearish setups run the same code on a price-mirrored frame.
+- Both are wired into `scripts/backtest.py` (`--strategies sr_retest,icc`).
+
+### 📊 Verdict (2018-07 → 2026-11, costs included)
+- **TCF: no edge in any variant.** Its own "only to the nearest zone, don't be greedy" rule *loses* significantly (E[R] −0.10, t −2.16); without the trend filter it is worse (−0.11, t −2.5).
+- **ICC: no edge as taught** (−0.04 to −0.10R with fixed 1.5R/2R/3R targets). It only turns positive with the bot's existing D1 trend filter **and** chandelier trail (+0.12R, t 1.33), which is below the t > 2 bar. Added to the live pair it raises return but lowers return-per-drawdown (0.669 → 0.625–0.658) and profitable months (54% → 48%).
+- Neither is enabled. Full tables are in `config/trading_params.yaml`.
+
+### 🧪 Tests
+- 11 new tests (`tests/test_price_action_strategies.py`).
+
+---
+
+## [v5.2.0] - 2026-12-08 - Second trend stream
+
+- **Added `trend_pullback_fast`**: the validated `trend_pullback` rules one frame down (H1 entry, H4 trend), at half risk. No parameter was re-tuned. Trade frequency, not edge per trade, was limiting returns.
+  - Over the same period (2018-07 → 2026-11): 8.8 → 16.9 R/yr, return/drawdown 0.55 → 0.67, profitable months 37% → 54%.
+  - Profitable in 6/6 neighbouring parameter sets. Caveat: its edge is concentrated in recent years (in-sample t 0.84, out-of-sample t 2.89), hence half risk with learner gating.
+- 8 new tests (`tests/test_trend_pullback_fast.py`).
+
+---
+
 ## [v5.1.2] - 2026-12-01 - Lower CPU use
 
 - **The H4 regime and the AI prediction are now computed once per closed bar, not every 30-second cycle.** Their inputs only change when a bar closes, so the results are identical.

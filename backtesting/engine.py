@@ -203,6 +203,8 @@ def run_strategy(
     """Simulate one strategy (one position at a time, like the live duplicate guard)."""
     from ai.attention_scorer import AttentionMarketScorer
     from strategies.day_trading import DayTradingStrategy
+    from strategies.icc import ICCStrategy
+    from strategies.sr_retest import SRRetestStrategy
     from strategies.scalping import ScalpingStrategy
     from strategies.signal_aggregator import SignalAggregator
     from strategies.swing_trading import SwingTradingStrategy
@@ -212,6 +214,10 @@ def run_strategy(
     settings = get_settings()
     if name.startswith("trend_pullback"):
         strategy = TrendPullbackStrategy(name)
+    elif name.startswith("sr_retest"):
+        strategy = SRRetestStrategy(name)
+    elif name.startswith("icc"):
+        strategy = ICCStrategy(name)
     else:
         strategy = {"scalping": ScalpingStrategy, "day_trading": DayTradingStrategy,
                     "swing_trading": SwingTradingStrategy}[name]()

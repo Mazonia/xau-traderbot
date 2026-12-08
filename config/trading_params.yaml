@@ -231,6 +231,68 @@ trend_pullback_fast:
   expected_r: 0.158       # backtest expectancy: the learner's prior
   expected_win_rate: 0.33
   learner_gating: true
+sr_retest:
+  # The CoffieFX method (strategies/sr_retest.py): H1 engulfing/rejection
+  # candle at an H4 "turning point", with the D1 trend, target = next level.
+  #
+  # VERDICT 2026-12-08 — NO EDGE. Backtest 2018-07..2026-11, costs included:
+  #     as built (max 3R)            614 trades  E[R] -0.018  t -0.27
+  #     "nearest zone" (max 1.5R)    641 trades  E[R] -0.104  t -2.16  <- loses, significantly
+  #     no D1 trend filter          1264 trades  E[R] -0.113  t -2.50  <- loses, significantly
+  #     3+ touch levels only         510 trades  E[R] -0.013  t -0.17
+  # Research only: NOT registered in core/bot.py, so `enabled` has no live effect.
+  enabled: false
+  version: '1'
+  timeframes:
+  - H1
+  - H4
+  swing_n: 2
+  level_lookback_bars: 300
+  level_tolerance_atr: 0.5
+  min_touches: 2
+  touch_tolerance_atr: 0.25
+  sl_buffer_atr: 0.1
+  min_sl_atr: 0.5
+  min_rr: 1.0
+  max_rr: 3.0
+  trend_ema_fast: 50
+  trend_ema_trend: 200
+  require_trend: true
+  atr_period: 14
+  active_sessions: []
+  learner_gating: true
+icc:
+  # Trades By Sci's ICC concept (strategies/icc.py): H4 break of structure,
+  # H1 correction, H1 continuation entry.
+  #
+  # VERDICT 2026-12-08 — NO EDGE AS TAUGHT. Backtest 2018-07..2026-11, costs included:
+  #     fixed 2R / 1.5R / 3R         475/560/402 trades  E[R] -0.079 / -0.036 / -0.097
+  #     + D1 trend filter            284 trades  E[R] +0.044  t 0.52
+  #     + chandelier trail           699 trades  E[R] +0.057  t 0.94
+  #     + D1 trend + trail           361 trades  E[R] +0.117  t 1.33  (OOS +0.20)
+  # Only positive once given the bot's own trend filter and trailing exit, and
+  # even then below the t > 2 bar. Added to the live pair at 0.25-0.5 risk it
+  # raises R/yr (16.9 -> 18.2-19.4) but LOWERS return/drawdown (0.669 -> 0.625-
+  # 0.658) and profitable months (54% -> 48%): monthly R correlates 0.41 with
+  # trend_pullback_fast. Research only: NOT registered in core/bot.py.
+  enabled: false
+  version: '1'
+  timeframes:
+  - H1
+  - H4
+  swing_n: 2
+  max_indication_age: 30
+  min_retrace: 0.382
+  sl_buffer_atr: 0.2
+  min_sl_atr: 0.75
+  max_sl_atr: 6.0
+  risk_reward_ratio: 2.0
+  require_trend: false
+  trend_ema_fast: 50
+  trend_ema_trend: 200
+  atr_period: 14
+  active_sessions: []
+  learner_gating: true
 regime:
   adx_period: 14
   adx_trending_threshold: 25
@@ -321,6 +383,15 @@ trailing_stop:
       partial_close_pct: 0
       atr_trail_multiplier: 3.0
       trail_only_after_breakeven: false
+    sr_retest:
+      # TCF: fixed target at the next level, stop below the candle. No BE/partial/trail.
+      breakeven_trigger_rr: 999
+      partial_close_pct: 0
+      trail_only_after_breakeven: true
+    icc:
+      breakeven_trigger_rr: 999
+      partial_close_pct: 0
+      trail_only_after_breakeven: true
 telegram:
   max_alerts_per_minute: 2
   daily_summary_time: '21:00'

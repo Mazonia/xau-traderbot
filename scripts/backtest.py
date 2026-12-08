@@ -35,7 +35,8 @@ OUT_DIR = DATA_DIR / "backtests"
 
 # Default look-back per strategy (bounded by available history)
 DEFAULT_START = {"scalping": None, "day_trading": "2023-01-01", "swing_trading": "2016-01-01",
-                 "trend_pullback": "2005-01-01", "trend_pullback_fast": "2018-07-01"}
+                 "trend_pullback": "2005-01-01", "trend_pullback_fast": "2018-07-01",
+                 "sr_retest": "2018-07-01", "icc": "2018-07-01"}
 
 
 def _apply_overrides(mode: str | None, sets: list[str]):

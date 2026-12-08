@@ -28,11 +28,16 @@ STRATEGY_FRAMES = {
     # Same validated rules, one frame down: ~4x the signals at ~45% of the
     # per-trade edge, so it runs at a reduced risk_multiplier.
     "trend_pullback_fast": ("H1", "H4"),
+    # Discretionary methods, mechanised (see each module's docstring)
+    "sr_retest": ("H1", "H4"),   # The CoffieFX: confirmation candles at turning points
+    "icc": ("H1", "H4"),         # Trades By Sci: indication -> correction -> continuation
 }
 
 # strategy → extra closed-bar frames it reads (handed over as ``strategy.context``)
 CONTEXT_FRAMES = {
     "scalping": ("D1",),
+    "sr_retest": ("D1",),
+    "icc": ("D1",),
 }
 
 

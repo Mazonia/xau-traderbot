@@ -432,7 +432,8 @@ class TradingBot:
 
         # ATR per strategy timeframe (for trailing stops)
         atr_by_strategy = {}
-        for strat, (tf, _) in _STRATEGY_FRAMES.items():
+        for strat in self.strategies:          # research-only frame entries are skipped
+            tf = _STRATEGY_FRAMES[strat][0]
             df_tf = closed.get(tf)
             if df_tf is not None:
                 df_tf = self.technical.add_atr(df_tf.copy())
