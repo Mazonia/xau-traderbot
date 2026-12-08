@@ -35,7 +35,7 @@ OUT_DIR = DATA_DIR / "backtests"
 
 # Default look-back per strategy (bounded by available history)
 DEFAULT_START = {"scalping": None, "day_trading": "2023-01-01", "swing_trading": "2016-01-01",
-                 "trend_pullback": "2005-01-01"}
+                 "trend_pullback": "2005-01-01", "trend_pullback_fast": "2018-07-01"}
 
 
 def _apply_overrides(mode: str | None, sets: list[str]):
@@ -76,7 +76,7 @@ def _worker(args: tuple) -> tuple[str, list[dict]]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--strategies", default="scalping,trend_pullback")
+    ap.add_argument("--strategies", default="scalping,trend_pullback,trend_pullback_fast")
     ap.add_argument("--start", default=None, help="UTC date; default depends on strategy")
     ap.add_argument("--end", default=None)
     ap.add_argument("--mode", default=None, help="safe | moderate | aggressive (default: active mode)")

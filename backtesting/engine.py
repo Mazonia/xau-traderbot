@@ -210,8 +210,11 @@ def run_strategy(
 
     cfg = (config or BacktestConfig()).resolved(name)
     settings = get_settings()
-    strategy = {"scalping": ScalpingStrategy, "day_trading": DayTradingStrategy,
-                "swing_trading": SwingTradingStrategy, "trend_pullback": TrendPullbackStrategy}[name]()
+    if name.startswith("trend_pullback"):
+        strategy = TrendPullbackStrategy(name)
+    else:
+        strategy = {"scalping": ScalpingStrategy, "day_trading": DayTradingStrategy,
+                    "swing_trading": SwingTradingStrategy}[name]()
     strategy.enabled = True  # backtests evaluate a strategy even when it is disabled live
     aggregator = SignalAggregator(adaptive=False)
     attention = AttentionMarketScorer(window=25) if use_attention else None

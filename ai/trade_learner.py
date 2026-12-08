@@ -67,7 +67,8 @@ from config.settings import DATA_DIR, get_settings
 from core.state_store import StateStore
 from database import crud
 
-KNOWN_STRATEGIES = ("scalping", "day_trading", "swing_trading", "trend_pullback")
+KNOWN_STRATEGIES = ("scalping", "day_trading", "swing_trading", "trend_pullback",
+                    "trend_pullback_fast")
 
 BASE_COMPONENT_WEIGHTS = {"technical": 40.0, "ai_prediction": 25.0, "sentiment": 20.0, "regime": 15.0}
 

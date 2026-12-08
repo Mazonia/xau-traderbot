@@ -199,6 +199,38 @@ trend_pullback:
   # The learner only sizes down / suspends on statistically significant live
   # underperformance, so it is safe to leave on (it needs 30+ live trades).
   learner_gating: true
+trend_pullback_fast:
+  # Same rules as trend_pullback, one frame down: H1 pullback to EMA20 inside
+  # an H4 trend (H4 EMA50/EMA200). Added because trade frequency, not edge per
+  # trade, was the binding constraint on this account's return.
+  #
+  # Backtest 2018-07..2026-11, costs included, vs the H4/D1 original over the
+  # SAME period (scripts/backtest.py):
+  #     H4/D1  : 211 trades,  E[R] 0.351, totR  74.2, maxDD -16.1R,  25 trades/yr
+  #     H1/H4  : 861 trades,  E[R] 0.158, totR 136.1, maxDD -33.1R, 103 trades/yr
+  # Out-of-sample E[R] 0.376 (better than the full-sample 0.158), t = 2.38.
+  #
+  # Run together at risk_multiplier 0.5 the pair returns 16.9R/yr at -25.3R
+  # maxDD (ratio 0.67) vs 8.8R/yr at -16.1R (ratio 0.55) for H4/D1 alone, and
+  # lifts profitable months from 37% to 54%. The two streams are correlated but
+  # not identical, which is where the improvement comes from.
+  enabled: true
+  version: '1'            # bump when the rules change: resets the learner's live record
+  timeframes:
+  - H1
+  - H4
+  ema_fast: 20
+  ema_slow: 50
+  trend_ema_fast: 50      # read on H4 for this variant
+  trend_ema_trend: 200
+  atr_period: 14
+  atr_sl_multiplier: 2.0
+  safety_tp_r: 10.0
+  active_sessions: []
+  risk_multiplier: 0.5    # half risk: thinner per-trade edge, 4x the trades
+  expected_r: 0.158       # backtest expectancy: the learner's prior
+  expected_win_rate: 0.33
+  learner_gating: true
 regime:
   adx_period: 14
   adx_trending_threshold: 25
@@ -279,6 +311,12 @@ trailing_stop:
       trail_only_after_breakeven: true
     trend_pullback:
       # Let winners run: no breakeven jump / partial at 1.2R, trail from bar one.
+      breakeven_trigger_rr: 999
+      partial_close_pct: 0
+      atr_trail_multiplier: 3.0
+      trail_only_after_breakeven: false
+    trend_pullback_fast:
+      # Identical exit management to trend_pullback (the trail IS the edge).
       breakeven_trigger_rr: 999
       partial_close_pct: 0
       atr_trail_multiplier: 3.0

@@ -45,13 +45,17 @@ class TrendPullbackStrategy(BaseStrategy):
 
     self_contained = True
 
-    def __init__(self):
-        params = dict(get_settings().trading_params.get("trend_pullback", {}) or {})
-        super().__init__(name="trend_pullback", params=params)
+    def __init__(self, name: str = "trend_pullback"):
+        """``name`` selects the config section, so the same validated rules can
+        run on more than one frame pair (see trend_pullback_fast)."""
+        params = dict(get_settings().trading_params.get(name, {}) or {})
+        super().__init__(name=name, params=params)
         self.ema_fast = int(params.get("ema_fast", 20))
         self.ema_slow = int(params.get("ema_slow", 50))
-        self.d1_ema_fast = int(params.get("d1_ema_fast", 50))
-        self.d1_ema_trend = int(params.get("d1_ema_trend", 200))
+        # Trend-frame EMAs. ``trend_ema_*`` is the frame-neutral name; the
+        # original ``d1_ema_*`` keys stay valid so existing configs still load.
+        self.d1_ema_fast = int(params.get("trend_ema_fast", params.get("d1_ema_fast", 50)))
+        self.d1_ema_trend = int(params.get("trend_ema_trend", params.get("d1_ema_trend", 200)))
         self.atr_period = int(params.get("atr_period", 14))
         self.atr_sl_multiplier = float(params.get("atr_sl_multiplier", 2.0))
         self.safety_tp_r = float(params.get("safety_tp_r", 10.0))
@@ -67,7 +71,8 @@ class TrendPullbackStrategy(BaseStrategy):
         self._min_confluence_score_override = val
 
     def daily_trend(self, d1: pd.DataFrame | None) -> str:
-        """UP / DOWN / NEUTRAL from the last closed daily bar."""
+        """UP / DOWN / NEUTRAL from the last closed bar of the trend frame
+        (D1 for trend_pullback, H4 for trend_pullback_fast)."""
         if d1 is None or len(d1) < self.d1_ema_trend + 5:
             return "NEUTRAL"
         close = d1["close"]

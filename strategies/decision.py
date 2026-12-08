@@ -25,6 +25,9 @@ STRATEGY_FRAMES = {
     "day_trading": ("H1", "H4"),
     "swing_trading": ("H4", "D1"),
     "trend_pullback": ("H4", "D1"),
+    # Same validated rules, one frame down: ~4x the signals at ~45% of the
+    # per-trade edge, so it runs at a reduced risk_multiplier.
+    "trend_pullback_fast": ("H1", "H4"),
 }
 
 # strategy → extra closed-bar frames it reads (handed over as ``strategy.context``)

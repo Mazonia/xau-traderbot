@@ -126,6 +126,7 @@ class TradingBot:
             "day_trading": DayTradingStrategy(),
             "swing_trading": SwingTradingStrategy(),
             "trend_pullback": TrendPullbackStrategy(),
+            "trend_pullback_fast": TrendPullbackStrategy("trend_pullback_fast"),
         }
 
         # ── AI & Self-Learning ───────────────────────────────────────────
