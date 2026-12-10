@@ -11,7 +11,7 @@ trade-learner mistake guard, account risk) stay in the caller.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from loguru import logger
@@ -107,6 +107,44 @@ def regime_context(regime, signal_direction: str, allow_counter: bool) -> tuple[
     return ctx, is_aligned
 
 
+def entry_filter_veto(name: str, df, direction: str, now_utc: datetime) -> str:
+    """
+    Optional per-strategy entry filters (all off unless set in the strategy's
+    config section). Returns the veto reason, or "" to allow the entry.
+
+        range_filter_hours: 24       BUY only in the lower part of the last N
+        range_position_max: 0.5      hours' high-low range, SELL only in the
+                                     upper part ("buy at a discount").
+        entry_hours_utc: [[1, 2], [7, 8], [13, 15]]   allowed [start, end) hours
+        skip_weekdays: [0]           0 = Monday ... 6 = Sunday
+    """
+    from config.settings import get_settings
+    cfg = get_settings().trading_params.get(name, {}) or {}
+
+    days = cfg.get("skip_weekdays") or []
+    if days and now_utc.weekday() in {int(x) for x in days}:
+        return f"filtered: weekday {now_utc:%a}"
+
+    windows = cfg.get("entry_hours_utc") or []
+    if windows:
+        h = now_utc.hour + now_utc.minute / 60.0
+        if not any(float(a) <= h < float(b) for a, b in windows):
+            return f"filtered: {now_utc:%H:%M} UTC outside entry windows"
+
+    hours = float(cfg.get("range_filter_hours", 0) or 0)
+    if hours > 0 and df is not None and len(df):
+        recent = df[df.index > df.index[-1] - timedelta(hours=hours)]
+        hi, lo = float(recent["high"].max()), float(recent["low"].min())
+        if hi > lo:
+            pos = (float(df["close"].iloc[-1]) - lo) / (hi - lo)   # 0 = range low, 1 = range high
+            limit = float(cfg.get("range_position_max", 0.5))
+            if direction == "BUY" and pos > limit:
+                return f"filtered: BUY at {pos:.0%} of the {hours:g}h range (premium)"
+            if direction == "SELL" and pos < 1 - limit:
+                return f"filtered: SELL at {pos:.0%} of the {hours:g}h range (discount)"
+    return ""
+
+
 def evaluate_strategy(
     name: str,
     strategy,
@@ -165,6 +203,10 @@ def evaluate_strategy(
 
     signal.metadata = dict(signal.metadata or {})
     direction = signal.direction.value
+
+    veto = entry_filter_veto(name, df, direction, now_utc)
+    if veto:
+        return Decision(signal=signal, reason=veto)
 
     if self_contained:
         return Decision(

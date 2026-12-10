@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [v5.4.0] - 2026-12-10 - Uptime alerts; YaggaFX lessons tested
+
+### 🔎 Why
+- **The bot was offline about half the time.** From 24 Nov to 10 Dec it was down ~155 of ~290 weekday market hours.
+  - The Windows event log shows 60 sleeps: 53 from closing the lid or pressing the power button, 4 from a low battery.
+  - It also shows 5 hard power losses (battery dead during power cuts).
+  - Nothing told the owner, and no strategy earns while the PC sleeps.
+- **The YaggaFX VVIP channel audit** found three habits worth testing on the bot's own strategies: 107 signals were replayed on real prices (report: `Desktop/yaggafx_research/YAGGAFX_AUDIT.md`).
+
+### ✨ Added
+- `core/uptime_watch.py` sends Telegram alerts:
+  - On start-up or after waking from sleep: how long the bot was offline (market hours only) and the weekly total.
+  - When the charger is disconnected or the power is cut.
+  - When the battery falls to 30% and to 15% while not charging (once per discharge).
+  - When the charger is reconnected.
+- `entry_filter_veto` in `strategies/decision.py` adds optional per-strategy entry filters:
+  - `range_filter_hours` / `range_position_max`: buy only at a "discount", sell only at a "premium".
+  - `entry_hours_utc`: session windows.
+  - `skip_weekdays`.
+  - All are **off**. They run on the same path live and in the backtester.
+
+### 📊 Verdict on the YaggaFX habits (live strategies, full history, costs included)
+| Filter | scalping (base +0.11R, 53.9R) | trend_pullback (+0.30R, 159.0R) | trend_pullback_fast (+0.16R, 136.1R) |
+|---|---|---|---|
+| Discount/premium, 24 h range | +0.03R, 7.0R | +0.33R, 113.5R | +0.14R, 57.4R |
+| His session windows | +0.05R, 9.0R | — | +0.21R, 119.6R |
+| No Mondays | +0.10R, 41.0R | +0.33R, 164.6R | +0.18R, 141.0R |
+
+- **None is adopted.** The first two filters cut total profit everywhere.
+- **Mondays are not losers** (trend_pullback ≈ 0R in both halves; scalping and fast +0.16R). Dropping a weekday on this evidence would be curve-fitting.
+- **What did hold up in his signals is already in the bot:** trading with the D1 trend (his with-trend signals +0.39R, the rest ≈ 0) and letting winners run (moving to break-even at TP1 halved his expectancy).
+
+### ✅ Checked
+- A replay of 1–10 Dec on MT5 data reproduces the two live trend_pullback losses to within $0.35.
+- It shows no setups on any strategy since 3 Dec. The missed scalps on 1–2 Dec fell inside PC sleep / no-internet windows.
+
+### 🧪 Tests
+- 14 new tests. 210 pass.
+
+---
+
 ## [v5.3.0] - 2026-12-08 - Popular discretionary methods, tested
 
 ### 🔎 Why

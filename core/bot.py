@@ -22,6 +22,7 @@ v3 highlights
 """
 
 import asyncio
+import html
 import json
 import os
 import sys
@@ -40,6 +41,7 @@ from core.guardian import TradingGuardian, active_sessions
 from core.mt5_connector import MT5Connector
 from core.scheduler import BotScheduler
 from core.state_store import StateStore
+from core.uptime_watch import UptimeWatch, read_battery
 from news.economic_events import EconomicEventsManager
 from database import crud
 from database.models import init_database
@@ -146,6 +148,8 @@ class TradingBot:
 
         # ── Notifications ────────────────────────────────────────────────
         self.telegram = TelegramNotifier(bot_instance=self)
+        # Offline-time and battery alerts (the PC sleeping was costing ~half the market hours)
+        self.uptime = UptimeWatch(DATA_DIR / "uptime_state.json")
 
         # ── State ────────────────────────────────────────────────────────
         self._cycle_count = 0
@@ -235,6 +239,7 @@ class TradingBot:
             logger.warning("⚠️ DEMO MODE flag is set — verify the MT5 account type before trusting results")
 
         await self._send_startup_status(account)
+        await self._uptime_check(startup=True)
 
         # Background jobs (news, economic calendar, daily report, retraining)
         self.scheduler.add_news_job(
@@ -322,6 +327,17 @@ class TradingBot:
         self._write_heartbeat(status="STOPPED")
         logger.info("Bot stopped successfully")
 
+    async def _uptime_check(self, startup: bool = False):
+        """Tell the owner about offline gaps and battery trouble. Never raises."""
+        try:
+            msgs = [self.uptime.on_startup(HEARTBEAT_FILE) if startup else self.uptime.on_cycle(),
+                    self.uptime.on_battery(await asyncio.to_thread(read_battery))]
+            for m in filter(None, msgs):
+                logger.warning(m.replace("\n", " | "))
+                await self.telegram.send_message(html.escape(m))
+        except Exception as e:
+            logger.debug(f"Uptime check failed: {e}")
+
     # ── Main loop ────────────────────────────────────────────────────────
 
     async def _main_loop(self):
@@ -332,6 +348,7 @@ class TradingBot:
         while self._running:
             self._cycle_count += 1
             cycle_start = time.time()
+            await self._uptime_check()
             try:
                 await self._run_cycle()
             except Exception as e:
